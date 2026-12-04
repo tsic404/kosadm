@@ -1,13 +1,13 @@
 module github.com/tsic404/kosadm
 
-go 1.26.0
+go 1.27.3
 
 require (
-	github.com/tsic404/kosd v0.0.0-20261119195124-fe2e6bdbc3e5
-	k8s.io/api v0.37.1
+	github.com/tsic404/kosd v0.0.0-20261202234956-fb4692f9aa6a
+	k8s.io/api v0.37.2
 	k8s.io/apiextensions-apiserver v0.37.1
-	k8s.io/apimachinery v0.37.1
-	k8s.io/client-go v0.37.1
+	k8s.io/apimachinery v0.37.2
+	k8s.io/client-go v0.37.2
 	sigs.k8s.io/controller-runtime v0.25.2
 )
 

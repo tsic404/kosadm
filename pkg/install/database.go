@@ -206,6 +206,10 @@ func servedNodePin(podSpec corev1.PodSpec) string {
 // its serving pods. No pod, or pods on more than one node, leaves the node
 // empty: nothing then shows which filesystem holds the file, and the caller
 // refuses instead of guessing.
+//
+// A database the workload reads from a PersistentVolumeClaim is reported with
+// that claim and no node: cluster storage serves one file on every node, so a
+// caller must not rebuild it as a host path on one machine.
 func ServedDatabase(ctx context.Context, kube kubernetes.Interface, namespace string) (DatabaseDelivery, bool, error) {
 	deployment, err := kube.AppsV1().Deployments(namespace).Get(ctx, ControlPlaneName, metav1.GetOptions{})
 	switch {
@@ -222,6 +226,11 @@ func ServedDatabase(ctx context.Context, kube kubernetes.Interface, namespace st
 		path := argumentValue(container.Args, "-database")
 		if path == "" {
 			return DatabaseDelivery{}, false, nil
+		}
+		// A claim-backed database lives in cluster storage: the file is not on
+		// any node's filesystem, so there is no host directory or node to pin.
+		if claim := servedClaim(podSpec, container, path); claim != "" {
+			return DatabaseDelivery{Path: path, Claim: claim}, true, nil
 		}
 		delivery := DatabaseDelivery{Path: path, Node: servedNodePin(podSpec)}
 		if delivery.Node == "" {
@@ -242,6 +251,25 @@ func ServedDatabase(ctx context.Context, kube kubernetes.Interface, namespace st
 		return delivery, true, nil
 	}
 	return DatabaseDelivery{}, false, nil
+}
+
+// servedClaim names the PersistentVolumeClaim one container reads the database
+// directory from. A claim serves the same file on every node, so a database
+// behind it is not a host delivery and must not be rewritten as one.
+func servedClaim(podSpec corev1.PodSpec, container corev1.Container, path string) string {
+	mount, found := effectiveMount(container.VolumeMounts, path)
+	if !found || mount.ReadOnly || mount.SubPath != "" || mount.SubPathExpr != "" {
+		return ""
+	}
+	for _, volume := range podSpec.Volumes {
+		if volume.Name != mount.Name {
+			continue
+		}
+		if volume.PersistentVolumeClaim != nil {
+			return volume.PersistentVolumeClaim.ClaimName
+		}
+	}
+	return ""
 }
 
 // servedPodNode names the node a workload without a node pin really serves its
@@ -473,9 +501,11 @@ func argumentValue(args []string, flag string) string {
 // without the delivery would point the new pod at the image's own empty
 // database (C-54, C-63). A plan that names the database but no node also takes
 // the served node, because the file is only reachable from the node that holds
-// it. A plan that names its own delivery keeps it untouched.
+// it. A plan that names its own delivery keeps it untouched, and a delivery
+// served from a claim is never inherited as one: a claim is cluster storage,
+// not a host path, so filling it into Database would render the wrong shape.
 func InheritDatabaseDelivery(plan Plan, served DatabaseDelivery, found bool) Plan {
-	if !found {
+	if !found || served.Claim != "" {
 		return plan
 	}
 	switch {

@@ -60,6 +60,38 @@ const (
 	// DatabaseVolume is the workload volume that carries the control-plane
 	// database the installation seeds.
 	DatabaseVolume = "database"
+	// StateDirectory is where a claim-backed control plane keeps the database
+	// the running workload serves (KOSD-C-56, KOSD-C-61). Installation renders
+	// no claim delivery; the names below describe the shape an upgrade has to
+	// recognize so it never rebuilds that database as a host file.
+	StateDirectory = "/var/lib/kosd/data"
+	// DatabasePath is the control-plane database inside StateDirectory.
+	DatabasePath = StateDirectory + "/kos.db"
+	// DataVolume is the workload volume that carries StateDirectory.
+	DataVolume = "data"
+	// DataClaimName is the claim backing DataVolume.
+	DataClaimName = "kos-control-plane-data"
+	// AuditDirectory is where the API server audit log is mounted read-only;
+	// the control plane reads it to answer audit-backed reads.
+	AuditDirectory = "/var/log/kubernetes/audit"
+	// AuditVolume is the workload volume that carries AuditDirectory.
+	AuditVolume = "audit"
+	// AuditLogPath is the audit log file inside AuditDirectory.
+	AuditLogPath = AuditDirectory + "/audit.log"
+	// TokenTableDirectory is where the control plane publishes the
+	// data-plane token table. It must be mounted writable: the process creates
+	// the table on first start, and an unwritable path stops app sessions.
+	TokenTableDirectory = "/var/lib/kos/app-tokens"
+	// TokenTableVolume is the workload volume that carries that directory.
+	TokenTableVolume = "app-tokens"
+	// ReferenceAdmissionAddress is where the control plane serves reference
+	// admission beside the API.
+	ReferenceAdmissionAddress = ":9443"
+	// ReferenceAdmissionPort is the port the webhook service exposes.
+	ReferenceAdmissionPort = 9443
+	// ControlPlaneGroup is the group the control-plane image runs as. The
+	// token directory is handed to the workload's account before it starts.
+	ControlPlaneGroup int64 = 65532
 )
 
 // Mode is an installation form (C-54).
@@ -111,6 +143,10 @@ type DatabaseDelivery struct {
 	Node string
 	// Owner is the account that owns the file.
 	Owner DatabaseIdentity
+	// Claim names the PersistentVolumeClaim that serves Path. A non-empty
+	// claim means the database lives in cluster storage, not on one node's
+	// filesystem, so Node is empty and no host directory carries the file.
+	Claim string
 }
 
 // Plan is one installation. It is data: rendering and the install run both
@@ -146,8 +182,8 @@ type Plan struct {
 	// the install process opened and the control plane serves (C-54, C-63).
 	// Rendering mounts its directory into the workload and points the process
 	// at it, so the credential the installation prints signs in against the
-	// database it wrote. Nil renders no database delivery, which leaves the
-	// workload on the image's own database.
+	// database it wrote. Nil renders no delivery, which leaves the workload on
+	// the image's own database.
 	Database *DatabaseDelivery
 }
 

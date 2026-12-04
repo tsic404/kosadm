@@ -318,7 +318,13 @@ func TestDeliverDatabaseHandsTheWorkloadTheSeededFile(t *testing.T) {
 		}
 		container, _ := containers[0].(map[string]any)
 		args, _ := container["args"].([]any)
-		if len(args) < 2 || args[0] != "-database" || args[1] != path {
+		found := false
+		for index := 0; index+1 < len(args); index++ {
+			if args[index] == "-database" && args[index+1] == path {
+				found = true
+			}
+		}
+		if !found {
 			t.Fatalf("the workload args = %v, want -database %s", container["args"], path)
 		}
 		return
