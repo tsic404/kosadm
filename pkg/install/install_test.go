@@ -302,9 +302,21 @@ func TestRenderKeepsTheSingleReplicaPromise(t *testing.T) {
 	}
 }
 
+// isReferenceGateRule reports the one cluster-scoped write the control-plane
+// role holds: the admission configuration that orders reference introduction
+// (KOSD-C-97, KOSD-C-98, KOSD-C-99).
+func isReferenceGateRule(groups, resources []string) bool {
+	if len(groups) != 1 || groups[0] != "admissionregistration.k8s.io" {
+		return false
+	}
+	return len(resources) == 1 && resources[0] == "validatingwebhookconfigurations"
+}
+
 // TestRenderKeepsClusterScopedWritesWithTheInstallPath pins C-04: the rendered
 // cluster role grants the kernel objects and read-only cluster facts, while
-// namespaced writes are roles in the namespaces the plan declares.
+// namespaced writes are roles in the namespaces the plan declares. The
+// reference gate configuration is the one cluster-scoped write the
+// control-plane identity holds (KOSD-C-99).
 func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 	plan := Plan{Mode: ModeExisting, Owner: "owner", Applications: []string{"shop"}}
 	documents, err := Render(plan)
@@ -321,6 +333,13 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 			groups := stringsOf(rule["apiGroups"])
 			verbs := stringsOf(rule["verbs"])
 			if containsString(groups, api.Group) {
+				continue
+			}
+			if document.Object.GetName() == ControlPlaneName &&
+				isReferenceGateRule(groups, stringsOf(rule["resources"])) {
+				// The gate writes its configuration when it becomes ready and
+				// removes it before it stops, so that one write cannot sit with
+				// the install path (KOSD-C-99).
 				continue
 			}
 			for _, verb := range verbs {
@@ -367,6 +386,45 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 			t.Fatalf("binding %s/%s binds %v, want ServiceAccount %s/%s",
 				binding.Object.GetNamespace(), binding.Object.GetName(), subject, DefaultNamespace, ControlPlaneServiceAccount)
 		}
+	}
+}
+
+// TestRenderGrantsControlPlaneTheReferenceGateConfiguration pins KOSD-C-97,
+// KOSD-C-98 and KOSD-C-99 in the rendered control-plane cluster role: the gate
+// creates its single validating webhook configuration once it is ready and
+// removes it before it stops, so the control-plane identity needs the whole
+// write set on exactly that resource.
+func TestRenderGrantsControlPlaneTheReferenceGateConfiguration(t *testing.T) {
+	plan := Plan{Mode: ModeExisting, Owner: "owner", Applications: []string{"shop"}}
+	documents, err := Render(plan)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	role := documentByName(t, documents, "ClusterRole", ControlPlaneName)
+	want := []string{"get", "list", "watch", "create", "update", "patch", "delete"}
+	matched := 0
+	for _, raw := range nestedSlice(t, role, "rules") {
+		rule := raw.(map[string]any)
+		if !containsString(stringsOf(rule["apiGroups"]), "admissionregistration.k8s.io") {
+			continue
+		}
+		matched++
+		resources := stringsOf(rule["resources"])
+		if len(resources) != 1 || resources[0] != "validatingwebhookconfigurations" {
+			t.Fatalf("reference gate rule reaches %v, want validatingwebhookconfigurations only", resources)
+		}
+		verbs := stringsOf(rule["verbs"])
+		if len(verbs) != len(want) {
+			t.Fatalf("reference gate rule grants %v, want %v", verbs, want)
+		}
+		for _, verb := range want {
+			if !containsString(verbs, verb) {
+				t.Fatalf("reference gate rule grants %v, want %v", verbs, want)
+			}
+		}
+	}
+	if matched != 1 {
+		t.Fatalf("control-plane cluster role carries %d admission registration rules, want exactly the reference gate", matched)
 	}
 }
 
