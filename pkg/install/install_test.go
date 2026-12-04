@@ -324,10 +324,24 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 		t.Fatalf("render: %v", err)
 	}
 	clusterRoles := documentsOfKind(documents, "ClusterRole")
-	if len(clusterRoles) != 2 {
-		t.Fatalf("rendered %d cluster roles, want one for the control plane and one for the node agent", len(clusterRoles))
+	if len(clusterRoles) != 3 {
+		t.Fatalf("rendered %d cluster roles, want one for the control plane, one for the node agent and one for the read-grant controller", len(clusterRoles))
 	}
 	for _, document := range clusterRoles {
+		if document.Object.GetName() == InstallerServiceAccount {
+			rules := nestedSlice(t, document.Object, "rules")
+			if len(rules) != 2 {
+				t.Fatalf("installer role has %d rules, want the named role write and the object-definition read", len(rules))
+			}
+			rule, ok := rules[0].(map[string]any)
+			if !ok {
+				t.Fatalf("installer role carries no rule object")
+			}
+			if names := stringsOf(rule["resourceNames"]); len(names) != 1 || names[0] != ControlPlaneName {
+				t.Fatalf("installer role writes %v, want the control-plane role only", rule["resourceNames"])
+			}
+			continue
+		}
 		for _, raw := range nestedSlice(t, document.Object, "rules") {
 			rule := raw.(map[string]any)
 			groups := stringsOf(rule["apiGroups"])
@@ -351,8 +365,8 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 		}
 	}
 	roles := documentsOfKind(documents, "Role")
-	if len(roles) != 2 {
-		t.Fatalf("rendered %d roles, want one for the installation and one for the declared namespace", len(roles))
+	if len(roles) != 3 {
+		t.Fatalf("rendered %d roles, want the control-plane, declared-namespace and installer roles", len(roles))
 	}
 	namespaces := make(map[string]bool)
 	for _, role := range roles {
@@ -362,12 +376,20 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 		t.Fatalf("roles live in %v, want the installation and the declared namespace", namespaces)
 	}
 	bindings := documentsOfKind(documents, "RoleBinding")
-	if len(bindings) != 2 {
-		t.Fatalf("rendered %d role bindings, want one per granted namespace", len(bindings))
+	if len(bindings) != 3 {
+		t.Fatalf("rendered %d role bindings, want one per granted namespace and one for the installer role", len(bindings))
 	}
 	for _, binding := range bindings {
 		roleKind, _, _ := unstructured.NestedString(binding.Object.Object, "roleRef", "kind")
 		roleName, _, _ := unstructured.NestedString(binding.Object.Object, "roleRef", "name")
+		if roleName == InstallerServiceAccount {
+			subjects := nestedSlice(t, binding.Object, "subjects")
+			if len(subjects) != 1 || subjects[0].(map[string]any)["name"] != InstallerServiceAccount {
+				t.Fatalf("binding %s/%s binds %v, want the installer identity",
+					binding.Object.GetNamespace(), binding.Object.GetName(), subjects)
+			}
+			continue
+		}
 		if roleKind != "Role" || roleName != ControlPlaneName {
 			t.Fatalf("binding %s/%s points at %s/%s, want Role/%s",
 				binding.Object.GetNamespace(), binding.Object.GetName(), roleKind, roleName, ControlPlaneName)
@@ -535,8 +557,11 @@ func TestRenderDeliversTheThreeArtifacts(t *testing.T) {
 				t.Fatalf("%s node agent role writes %v, want the device facts only", mode, rule["resources"])
 			}
 		}
-		if mode != ModeExternal && len(documentsOfKind(documents, "Deployment")) != 1 {
-			t.Fatalf("%s render carries no control-plane workload", mode)
+		if mode != ModeExternal {
+			if len(documentsOfKind(documents, "Deployment")) != 2 {
+				t.Fatalf("%s render carries %d deployments, want the control plane and the read-grant controller", mode, len(documentsOfKind(documents, "Deployment")))
+			}
+			documentByName(t, documents, "Deployment", InstallerServiceAccount)
 		}
 	}
 }
@@ -711,5 +736,78 @@ spec:
 	}
 	if len(definitions) != 1 || definitions[0].GetKind() != "CustomResourceDefinition" {
 		t.Fatalf("definitions = %v, want the object class only", definitions)
+	}
+}
+
+// TestRenderGrantsControlPlaneExtensionReads pins KOSD-C-79 at the install
+// boundary: the control-plane role reads exactly the API groups the installed
+// classes declare, and the installation remains the only writer of the grant
+// (KOSD-C-04).
+func TestRenderGrantsControlPlaneExtensionReads(t *testing.T) {
+	plan := Plan{
+		Mode:            ModeExisting,
+		Owner:           "owner",
+		ExtensionGroups: []string{"widgets.example.test", "notification.kos.tsic.top"},
+	}
+	documents, err := Render(plan)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	role := documentByName(t, documents, "ClusterRole", ControlPlaneName)
+	want := []string{"notification.kos.tsic.top", "widgets.example.test"}
+	found := false
+	for _, raw := range nestedSlice(t, role, "rules") {
+		rule := raw.(map[string]any)
+		groups := stringsOf(rule["apiGroups"])
+		if len(groups) != len(want) {
+			continue
+		}
+		matches := true
+		for index := range want {
+			if groups[index] != want[index] {
+				matches = false
+				break
+			}
+		}
+		if !matches {
+			continue
+		}
+		resources := stringsOf(rule["resources"])
+		verbs := stringsOf(rule["verbs"])
+		if len(resources) != 1 || resources[0] != "*" ||
+			len(verbs) != 3 || !containsString(verbs, "get") || !containsString(verbs, "list") || !containsString(verbs, "watch") {
+			t.Fatalf("extension read rule = groups %v resources %v verbs %v, want get/list/watch on every resource",
+				groups, resources, verbs)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatalf("control-plane role carries no rule for %v", want)
+	}
+}
+
+// TestPlanNormalizeExtensionGroups rejects a group that is not a DNS
+// subdomain and deduplicates the rest, leaving the kernel group out.
+func TestPlanNormalizeExtensionGroups(t *testing.T) {
+	plan := Plan{
+		Mode:            ModeExisting,
+		Owner:           "owner",
+		ExtensionGroups: []string{"b.example.test", "a.example.test", "b.example.test", api.Group, ""},
+	}
+	normalized, err := plan.Normalize()
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	want := []string{"a.example.test", "b.example.test"}
+	if len(normalized.ExtensionGroups) != len(want) {
+		t.Fatalf("groups = %v, want %v", normalized.ExtensionGroups, want)
+	}
+	for index := range want {
+		if normalized.ExtensionGroups[index] != want[index] {
+			t.Fatalf("groups = %v, want %v", normalized.ExtensionGroups, want)
+		}
+	}
+	if _, err := (Plan{Mode: ModeExisting, Owner: "owner", ExtensionGroups: []string{"bad group"}}).Normalize(); err == nil {
+		t.Fatal("normalized an invalid extension group")
 	}
 }

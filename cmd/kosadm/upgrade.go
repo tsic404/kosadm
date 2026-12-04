@@ -317,6 +317,8 @@ func runUpgradePlatform(args []string, out io.Writer) error {
 		Definitions:         source,
 		Dynamic:             managedClients.dynamic,
 		Frameworks:          frameworks,
+		Artifacts:           frameworks.Artifacts,
+		ReadGrantTimeout:    5 * time.Minute,
 		ControlPlaneCluster: controlPlane,
 	}
 	result, upgradeErr := install.Upgrade(ctx, config)
@@ -727,6 +729,9 @@ func runUpgradeExtension(args []string, out io.Writer) error {
 	installation, err := installer.Install(ctx)
 	if err != nil {
 		return fmt.Errorf("apply the extension upgrade: %w", err)
+	}
+	if err := install.GrantExtensionReads(ctx, clients.dynamic, clients.extended, artifacts, install.DefaultNamespace, 0); err != nil {
+		return fmt.Errorf("refresh the control-plane extension reads: %w", err)
 	}
 	for _, target := range targets {
 		component, found := installation.Component(target.Component)

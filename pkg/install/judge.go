@@ -182,8 +182,9 @@ func (j Judgement) allowed(ref v1beta1.ObjectRef, verb string, extensionKinds ma
 // renderedClusterPermissions maps a rendered cluster-scoped permission to the
 // service account it authorizes (C-54).
 var renderedClusterPermissions = map[string]string{
-	ControlPlaneName: ControlPlaneServiceAccount,
-	NodeAgentName:    NodeAgentServiceAccount,
+	ControlPlaneName:        ControlPlaneServiceAccount,
+	NodeAgentName:           NodeAgentServiceAccount,
+	InstallerServiceAccount: InstallerServiceAccount,
 }
 
 // renderedClusterPermission checks one rendered cluster-scoped permission a

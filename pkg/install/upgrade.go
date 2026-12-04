@@ -49,6 +49,12 @@ type UpgradeConfig struct {
 	ControlPlaneCluster *Cluster
 	// Ready observes the upgraded control plane; nil skips the readiness step.
 	Ready Ready
+	// Artifacts resolves installed components' packages; nil leaves the
+	// post-upgrade grant to the kernel handoff alone.
+	Artifacts extension.ArtifactSource
+	// ReadGrantTimeout bounds the wait for the upgraded kernel's handoff;
+	// zero reads it once without waiting.
+	ReadGrantTimeout time.Duration
 	// Frameworks judges the installed extensions that depend on a framework API
 	// version this release stops serving (C-16). Its Frameworks field names the
 	// versions the installed kernel serves and its Artifacts resolves the
@@ -130,6 +136,17 @@ func Upgrade(ctx context.Context, config UpgradeConfig) (UpgradeResult, error) {
 	if err := applyDefinitions(ctx, config, definitions, &result); err != nil {
 		return result, err
 	}
+	groups, found, err := ReadDeclaredGroups(ctx, config.Dynamic, plan.Namespace)
+	if err != nil {
+		return result, err
+	}
+	if !found {
+		groups, err = ExistingExtensionGroups(ctx, config.Dynamic)
+		if err != nil {
+			return result, err
+		}
+	}
+	plan.ExtensionGroups = groups
 	documents, err := Render(plan)
 	if err != nil {
 		return result, err
@@ -150,6 +167,9 @@ func Upgrade(ctx context.Context, config UpgradeConfig) (UpgradeResult, error) {
 		if err := config.Ready(ctx); err != nil {
 			return result, fmt.Errorf("the upgraded control plane does not answer: %w", err)
 		}
+	}
+	if err := GrantExtensionReads(ctx, config.Dynamic, config.APIExtensions, config.Artifacts, plan.Namespace, config.ReadGrantTimeout); err != nil {
+		return result, fmt.Errorf("grant the control-plane extension reads: %w", err)
 	}
 	return result, nil
 }

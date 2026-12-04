@@ -54,7 +54,7 @@ func Render(plan Plan) ([]Document, error) {
 		},
 		{
 			GVR:    schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"},
-			Object: clusterRole(labels),
+			Object: clusterRole(plan, labels),
 		},
 		{
 			GVR:    schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"},
@@ -75,8 +75,13 @@ func Render(plan Plan) ([]Document, error) {
 	// the agent runs where the nodes are, which is the managed cluster even
 	// when the control plane runs elsewhere (C-54).
 	documents = append(documents, nodeAgentDocuments(plan, labels)...)
+	// The external form keeps the control plane in a separate cluster; the
+	// installation identity has no client to the managed cluster's role, so
+	// the read-grant controller is rendered only in the single-cluster forms
+	// (ADR-046 scopes that form out).
 	if plan.Mode != ModeExternal {
 		documents = append(documents, controlPlaneDocuments(plan, labels)...)
+		documents = append(documents, readGrantControllerDocuments(plan, labels)...)
 	}
 	documents = sortedDocuments(documents)
 	return documents, nil
@@ -129,6 +134,108 @@ func controlPlaneDocuments(plan Plan, labels map[string]any) []Document {
 			Object: controlPlaneService(plan, labels),
 		},
 	}
+}
+
+// readGrantControllerDocuments renders the installation's read-grant
+// controller. The kernel publishes the groups it serves as a namespaced
+// ConfigMap; this controller runs as the installation and writes the control
+// plane's cluster-scoped read grant (KOSD-C-04, KOSD-C-79). It is separate
+// from the control plane: the control-plane identity never writes the grant,
+// and a component loaded after the installation is authorized without another
+// installer run.
+func readGrantControllerDocuments(plan Plan, labels map[string]any) []Document {
+	return []Document{
+		{
+			GVR: schema.GroupVersionResource{Version: "v1", Resource: "serviceaccounts"},
+			Object: object("v1", "ServiceAccount", InstallerServiceAccount, plan.Namespace, map[string]any{
+				"metadata": map[string]any{"labels": labels},
+			}),
+		},
+		{
+			GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"},
+			Object: object("rbac.authorization.k8s.io/v1", "ClusterRole", InstallerServiceAccount, "", map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"rules": []any{
+					map[string]any{
+						"apiGroups":     []any{"rbac.authorization.k8s.io"},
+						"resources":     []any{"clusterroles"},
+						"resourceNames": []any{ControlPlaneName},
+						"verbs":         []any{"get", "update", "patch", "escalate"},
+					},
+					rule([]string{"apiextensions.k8s.io"}, []string{"customresourcedefinitions"}, []string{"get", "list", "watch"}),
+				},
+			}),
+		},
+		{
+			GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"},
+			Object: object("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", InstallerServiceAccount, "", map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"roleRef": map[string]any{
+					"apiGroup": "rbac.authorization.k8s.io",
+					"kind":     "ClusterRole",
+					"name":     InstallerServiceAccount,
+				},
+				"subjects": []any{map[string]any{
+					"kind":      "ServiceAccount",
+					"name":      InstallerServiceAccount,
+					"namespace": plan.Namespace,
+				}},
+			}),
+		},
+		{
+			GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"},
+			Object: object("rbac.authorization.k8s.io/v1", "Role", InstallerServiceAccount, plan.Namespace, map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"rules":    []any{rule([]string{""}, []string{"configmaps"}, []string{"get", "list", "watch"})},
+			}),
+		},
+		{
+			GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
+			Object: object("rbac.authorization.k8s.io/v1", "RoleBinding", InstallerServiceAccount, plan.Namespace, map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"roleRef": map[string]any{
+					"apiGroup": "rbac.authorization.k8s.io",
+					"kind":     "Role",
+					"name":     InstallerServiceAccount,
+				},
+				"subjects": []any{map[string]any{
+					"kind":      "ServiceAccount",
+					"name":      InstallerServiceAccount,
+					"namespace": plan.Namespace,
+				}},
+			}),
+		},
+		{
+			GVR:    schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+			Object: readGrantControllerDeployment(plan, labels),
+		},
+	}
+}
+
+// readGrantControllerDeployment runs the control-plane image in the authorize
+// mode. The image carries the controller; the service account carries the
+// grant write.
+func readGrantControllerDeployment(plan Plan, labels map[string]any) *unstructured.Unstructured {
+	selector := map[string]any{"app": InstallerServiceAccount}
+	return object("apps/v1", "Deployment", InstallerServiceAccount, plan.Namespace, map[string]any{
+		"metadata": map[string]any{"labels": labels},
+		"spec": map[string]any{
+			"replicas": int64(1),
+			"selector": map[string]any{"matchLabels": selector},
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": selector},
+				"spec": map[string]any{
+					"serviceAccountName": InstallerServiceAccount,
+					"containers": []any{map[string]any{
+						"name":    InstallerServiceAccount,
+						"image":   plan.Image,
+						"command": []any{"/usr/local/bin/kos-control-plane", "authorize-reads"},
+						"args":    []any{"--namespace", plan.Namespace},
+					}},
+				},
+			},
+		},
+	})
 }
 
 // grantNamespaces lists the namespaces the installation may write namespaced
@@ -215,24 +322,31 @@ func object(apiVersion, kind, name, namespace string, fields map[string]any) *un
 // are cluster-wide because the endpoint reconciler's startup rebuild lists
 // every route object to release the ones a removed endpoint left behind
 // (C-43, C-44).
-func clusterRole(labels map[string]any) *unstructured.Unstructured {
+func clusterRole(plan Plan, labels map[string]any) *unstructured.Unstructured {
+	rules := []any{
+		rule([]string{api.Group}, []string{"*"}, []string{"*"}),
+		rule([]string{""}, []string{
+			"events", "namespaces", "nodes", "persistentvolumes", "serviceaccounts", "services",
+		}, []string{"get", "list", "watch"}),
+		rule([]string{"apiextensions.k8s.io"}, []string{"customresourcedefinitions"}, []string{"get", "list", "watch"}),
+		rule([]string{"storage.k8s.io"}, []string{"storageclasses"}, []string{"get", "list", "watch"}),
+		rule([]string{"networking.k8s.io"}, []string{"ingressclasses", "ingresses"}, []string{"get", "list", "watch"}),
+		rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles", "clusterrolebindings"}, []string{"get", "list", "watch"}),
+		// The reference gate: the control plane writes the admission
+		// configuration that orders reference introduction when the gate
+		// becomes ready and stops (KOSD-C-97, KOSD-C-98, KOSD-C-99).
+		rule([]string{"admissionregistration.k8s.io"}, []string{"validatingwebhookconfigurations"},
+			[]string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+	}
+	if len(plan.ExtensionGroups) > 0 {
+		// The installation is the only writer of the extension read grant;
+		// the control plane gets reads on exactly the groups the installed
+		// classes declare (KOSD-C-04, KOSD-C-79).
+		rules = append(rules, rule(plan.ExtensionGroups, []string{"*"}, []string{"get", "list", "watch"}))
+	}
 	return object("rbac.authorization.k8s.io/v1", "ClusterRole", ControlPlaneName, "", map[string]any{
 		"metadata": map[string]any{"labels": labels},
-		"rules": []any{
-			rule([]string{api.Group}, []string{"*"}, []string{"*"}),
-			rule([]string{""}, []string{
-				"events", "namespaces", "nodes", "persistentvolumes", "serviceaccounts", "services",
-			}, []string{"get", "list", "watch"}),
-			rule([]string{"apiextensions.k8s.io"}, []string{"customresourcedefinitions"}, []string{"get", "list", "watch"}),
-			rule([]string{"storage.k8s.io"}, []string{"storageclasses"}, []string{"get", "list", "watch"}),
-			rule([]string{"networking.k8s.io"}, []string{"ingressclasses", "ingresses"}, []string{"get", "list", "watch"}),
-			rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles", "clusterrolebindings"}, []string{"get", "list", "watch"}),
-			// The reference gate: the control plane writes the admission
-			// configuration that orders reference introduction when the gate
-			// becomes ready and stops (KOSD-C-97, KOSD-C-98, KOSD-C-99).
-			rule([]string{"admissionregistration.k8s.io"}, []string{"validatingwebhookconfigurations"},
-				[]string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-		},
+		"rules":    rules,
 	})
 }
 

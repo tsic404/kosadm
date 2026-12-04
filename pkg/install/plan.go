@@ -166,6 +166,11 @@ type Plan struct {
 	// Applications are the namespaces the applications to install declare.
 	// Installation verifies each exists and never creates one (C-54).
 	Applications []string
+	// ExtensionGroups are the API groups the installed components' object
+	// classes declare. The control plane gets get/list/watch on them so the
+	// kernel can deliver extension objects (KOSD-C-79); the installation is
+	// the only writer of that cluster-scoped grant (KOSD-C-04).
+	ExtensionGroups []string
 	// Image is the control-plane image; empty selects DefaultImage.
 	Image string
 	// NodeAgentImage is the node-agent image; empty selects
@@ -272,6 +277,23 @@ func (p Plan) Normalize() (Plan, error) {
 	}
 	sort.Strings(applications)
 	p.Applications = applications
+	groups := make([]string, 0, len(p.ExtensionGroups))
+	seenGroups := map[string]bool{}
+	for _, group := range p.ExtensionGroups {
+		if group == "" || group == api.Group {
+			continue
+		}
+		if problems := validation.IsDNS1123Subdomain(group); len(problems) > 0 {
+			return Plan{}, fmt.Errorf("extension API group %q is not a DNS subdomain: %s", group, problems[0])
+		}
+		if seenGroups[group] {
+			continue
+		}
+		seenGroups[group] = true
+		groups = append(groups, group)
+	}
+	sort.Strings(groups)
+	p.ExtensionGroups = groups
 	return p, nil
 }
 
