@@ -205,11 +205,16 @@ func object(apiVersion, kind, name, namespace string, fields map[string]any) *un
 // clusterRole grants the control plane its cluster-scoped reach: the kernel
 // objects it reconciles and read access to the cluster facts a projection
 // shows. Cluster-scoped writes belong to the install path, never to the
-// control plane (C-04), so every fact here stays read-only. Events are
-// cluster-wide because the overview and detail pages read them across
-// namespaces (C-64); services and ingresses are cluster-wide because the
-// endpoint reconciler's startup rebuild lists every route object to release
-// the ones a removed endpoint left behind (C-43, C-44).
+// control plane (C-04), with one exception: the reference gate. Its single
+// validating webhook configuration is created once the gate is ready and
+// removed before the gate stops, so the process that runs the gate has to
+// write it (KOSD-C-97, KOSD-C-98, KOSD-C-99). The grant is exactly that one
+// resource; no other cluster-scoped object, and no mutating or conversion
+// configuration, comes with it. Events are cluster-wide because the overview
+// and detail pages read them across namespaces (C-64); services and ingresses
+// are cluster-wide because the endpoint reconciler's startup rebuild lists
+// every route object to release the ones a removed endpoint left behind
+// (C-43, C-44).
 func clusterRole(labels map[string]any) *unstructured.Unstructured {
 	return object("rbac.authorization.k8s.io/v1", "ClusterRole", ControlPlaneName, "", map[string]any{
 		"metadata": map[string]any{"labels": labels},
@@ -222,6 +227,11 @@ func clusterRole(labels map[string]any) *unstructured.Unstructured {
 			rule([]string{"storage.k8s.io"}, []string{"storageclasses"}, []string{"get", "list", "watch"}),
 			rule([]string{"networking.k8s.io"}, []string{"ingressclasses", "ingresses"}, []string{"get", "list", "watch"}),
 			rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles", "clusterrolebindings"}, []string{"get", "list", "watch"}),
+			// The reference gate: the control plane writes the admission
+			// configuration that orders reference introduction when the gate
+			// becomes ready and stops (KOSD-C-97, KOSD-C-98, KOSD-C-99).
+			rule([]string{"admissionregistration.k8s.io"}, []string{"validatingwebhookconfigurations"},
+				[]string{"get", "list", "watch", "create", "update", "patch", "delete"}),
 		},
 	})
 }
