@@ -370,6 +370,53 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 	}
 }
 
+// TestRenderGrantsControlPlaneClusterWideRouteReads pins KOSD-C-43, KOSD-C-44
+// and KOSD-C-64 in the rendered cluster role: the endpoint reconciler rebuilds
+// its ledger and releases stale routes by listing every namespace's services
+// and ingresses, and the overview reads events cluster-wide. A namespaced Role
+// cannot grant those reads, so the control-plane cluster role must carry them.
+func TestRenderGrantsControlPlaneClusterWideRouteReads(t *testing.T) {
+	plan := Plan{Mode: ModeExisting, Owner: "owner", Applications: []string{"shop"}}
+	documents, err := Render(plan)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	role := documentByName(t, documents, "ClusterRole", ControlPlaneName)
+	type resourceKey struct{ group, resource string }
+	reads := make(map[resourceKey]map[string]bool)
+	for _, raw := range nestedSlice(t, role, "rules") {
+		rule := raw.(map[string]any)
+		for _, group := range stringsOf(rule["apiGroups"]) {
+			for _, resource := range stringsOf(rule["resources"]) {
+				key := resourceKey{group: group, resource: resource}
+				if reads[key] == nil {
+					reads[key] = make(map[string]bool)
+				}
+				for _, verb := range stringsOf(rule["verbs"]) {
+					reads[key][verb] = true
+				}
+			}
+		}
+	}
+	for _, key := range []resourceKey{
+		{group: "", resource: "events"},
+		{group: "", resource: "services"},
+		{group: "networking.k8s.io", resource: "ingresses"},
+	} {
+		verbs, found := reads[key]
+		if !found {
+			t.Fatalf("control-plane cluster role does not reach %q in group %q; the startup rebuild and the event read list it across namespaces",
+				key.resource, key.group)
+		}
+		for _, verb := range []string{"get", "list", "watch"} {
+			if !verbs[verb] {
+				t.Fatalf("control-plane cluster role grants %v on %q in group %q, want get, list and watch",
+					verbs, key.resource, key.group)
+			}
+		}
+	}
+}
+
 // TestRenderDeliversTheThreeArtifacts pins C-54: an installation delivers the
 // control plane, the per-node agent and the management CLI. The render carries
 // the first two; the CLI is the binary this repository builds.
