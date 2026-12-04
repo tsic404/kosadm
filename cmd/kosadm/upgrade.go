@@ -361,7 +361,10 @@ func settleUpgradeDelivery(ctx context.Context, kube kubernetes.Interface, plan 
 	if err != nil {
 		return install.Plan{}, err
 	}
-	if found && served.Node == "" {
+	switch {
+	case found && served.Claim != "":
+		return settleClaimDelivery(served)
+	case found && served.Node == "":
 		return install.Plan{}, exitError{message: fmt.Sprintf(
 			"the running control plane serves %s but its workload names no node and no running pod shows the node it is on: a hostPath reads one machine's filesystem, so the upgrade cannot show which file a replacement would keep serving; re-install so the workload records the node that holds the database", served.Path), code: 2}
 	}
@@ -406,6 +409,18 @@ func settleUpgradeDelivery(ctx context.Context, kube kubernetes.Interface, plan 
 		return install.Plan{}, err
 	}
 	return plan, nil
+}
+
+// settleClaimDelivery refuses to upgrade a database the running control plane
+// reads from cluster storage. The upgrade re-renders the workload from this
+// package, which has no claim delivery, and this command cannot open the
+// claim's file from the host; either path would replace a running database with
+// one that does not hold its accounts. Refusing names the recovery instead of
+// silently starting the control plane on an empty database (C-54, C-61).
+func settleClaimDelivery(served install.DatabaseDelivery) (install.Plan, error) {
+	return install.Plan{}, exitError{message: fmt.Sprintf(
+		"the running control plane serves %s from PersistentVolumeClaim %q, which this upgrade cannot open or re-render: it would replace a running database with a host file that does not hold its accounts; keep this installation on its release manifests, or re-install with --identity-database %s so the accounts move to a seeded host database before upgrading",
+		served.Path, served.Claim, served.Path), code: 2}
 }
 
 // requireUsableDatabase refuses a location the maintenance records cannot be

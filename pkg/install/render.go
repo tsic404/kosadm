@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -297,20 +298,27 @@ func clusterRoleBinding(plan Plan, labels map[string]any) *unstructured.Unstruct
 // form mounts the credential to the managed cluster: the secret is written by
 // the install run and never leaves the control-plane cluster (C-14). Every form
 // mounts the package directory, so an operator delivers an extension artifact
-// by dropping it on the host (C-17). An installation that seeded a database
-// mounts it too: the process serves the file the install wrote, so the
-// credential it prints signs in (C-54, C-63). That mount is a hostPath, which
-// reads one node's filesystem, so the workload is pinned to the node holding
-// the file; an unpinned workload can land elsewhere and serve an empty
-// database. The pin is a required node affinity on the node's own name rather
-// than a nodeName field: nodeName bypasses the scheduler, so a drain would
-// evict the pod and the replacement would be bound straight back onto the node
-// the operator is taking out (KOSD-C-65).
+// by dropping it on the host (C-17), and the audit and token-table directories,
+// because the process reads the API server's audit log and publishes the
+// data-plane token table beside the database (KOSD-C-14, KOSD-C-85).
+//
+// An installation that seeded a database mounts that file's directory: the
+// process serves the file the install wrote, so the credential it prints signs
+// in (C-54, C-63). That mount is a hostPath, which reads one node's
+// filesystem, so the workload is pinned to the node holding the file. A plan
+// that seeded none keeps the image's own database: it renders no delivery, so
+// no claim has to be provisioned before the workload can start.
 func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unstructured {
 	selector := map[string]any{"app": ControlPlaneName}
 	mounts := []any{}
 	volumes := []any{}
-	args := []any{}
+	args := []any{
+		"-packages", PackageDirectory,
+		"-webhook-address", ReferenceAdmissionAddress,
+		"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":" + strconv.Itoa(ReferenceAdmissionPort),
+		"-audit-log", AuditLogPath,
+		"-token-table-dir", TokenTableDirectory,
+	}
 	// The database mount comes first: its directory may be a parent of the
 	// package directory, and a parent mounted after its child would hide it.
 	pinnedNode := ""
@@ -334,24 +342,53 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		// differs from its label, which is exactly the node it must reach.
 		pinnedNode = plan.Database.Node
 	}
-	mounts = append(mounts, map[string]any{
-		"name":      PackageVolume,
-		"mountPath": PackageDirectory,
-		"readOnly":  true,
-	})
-	volumes = append(volumes, map[string]any{
-		"name": PackageVolume,
-		"hostPath": map[string]any{
-			"path": PackageDirectory,
-			"type": "DirectoryOrCreate",
+	mounts = append(mounts,
+		map[string]any{
+			"name":      PackageVolume,
+			"mountPath": PackageDirectory,
+			"readOnly":  true,
 		},
-	})
-	args = append(args, "-packages", PackageDirectory)
+		map[string]any{
+			"name":      AuditVolume,
+			"mountPath": AuditDirectory,
+			"readOnly":  true,
+		},
+		map[string]any{
+			"name":      TokenTableVolume,
+			"mountPath": TokenTableDirectory,
+		},
+	)
+	volumes = append(volumes,
+		map[string]any{
+			"name": PackageVolume,
+			"hostPath": map[string]any{
+				"path": PackageDirectory,
+				"type": "DirectoryOrCreate",
+			},
+		},
+		map[string]any{
+			"name": AuditVolume,
+			"hostPath": map[string]any{
+				"path": AuditDirectory,
+				"type": "DirectoryOrCreate",
+			},
+		},
+		map[string]any{
+			"name": TokenTableVolume,
+			"hostPath": map[string]any{
+				"path": TokenTableDirectory,
+				"type": "DirectoryOrCreate",
+			},
+		},
+	)
 	container := map[string]any{
 		"name":  ControlPlaneName,
 		"image": plan.Image,
-		"ports": []any{map[string]any{"containerPort": int64(8080)}},
-		"args":  args,
+		"ports": []any{
+			map[string]any{"containerPort": int64(8080)},
+			map[string]any{"containerPort": int64(ReferenceAdmissionPort)},
+		},
+		"args": args,
 	}
 	if plan.Database != nil {
 		container["securityContext"] = map[string]any{
@@ -374,11 +411,35 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"secret": map[string]any{"secretName": ManagedCredentialSecret},
 		})
 	}
+	tokenOwner := fmt.Sprintf("%d:%d", ControlPlaneGroup, ControlPlaneGroup)
+	if plan.Database != nil {
+		tokenOwner = fmt.Sprintf("%d:%d", plan.Database.Owner.UID, plan.Database.Owner.GID)
+	}
 	container["volumeMounts"] = mounts
 	podSpec := map[string]any{
 		"serviceAccountName": ControlPlaneServiceAccount,
-		"containers":         []any{container},
-		"volumes":            volumes,
+		"securityContext":    map[string]any{"fsGroup": ControlPlaneGroup},
+		"initContainers": []any{map[string]any{
+			// fsGroup does not change a hostPath's owner, so the kubelet would
+			// leave the token directory owned by root and the unprivileged
+			// process could not publish the table. The init container hands the
+			// directory to the account the workload runs as before it starts.
+			// It stays world-traversable and the table is world-readable: the
+			// data plane mounts the same directory under another account and
+			// reads the table without being the owner (KOSD-C-14, KOSD-C-85).
+			"name":  "prepare-app-tokens",
+			"image": plan.Image,
+			"command": []any{"/bin/sh", "-c",
+				"mkdir -p " + TokenTableDirectory + " && chown " + tokenOwner + " " + TokenTableDirectory +
+					" && chmod 0755 " + TokenTableDirectory},
+			"securityContext": map[string]any{"runAsUser": int64(0)},
+			"volumeMounts": []any{map[string]any{
+				"name":      TokenTableVolume,
+				"mountPath": TokenTableDirectory,
+			}},
+		}},
+		"containers": []any{container},
+		"volumes":    volumes,
 	}
 	if pinnedNode != "" {
 		// A required node affinity selects the node by its name through the
@@ -413,17 +474,25 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 	})
 }
 
-// controlPlaneService exposes the control-plane API inside the cluster.
+// controlPlaneService exposes the control-plane API and its reference admission
+// webhook inside the cluster.
 func controlPlaneService(plan Plan, labels map[string]any) *unstructured.Unstructured {
 	return object("v1", "Service", ControlPlaneName, plan.Namespace, map[string]any{
 		"metadata": map[string]any{"labels": labels},
 		"spec": map[string]any{
 			"selector": map[string]any{"app": ControlPlaneName},
-			"ports": []any{map[string]any{
-				"name":       "http",
-				"port":       int64(8080),
-				"targetPort": int64(8080),
-			}},
+			"ports": []any{
+				map[string]any{
+					"name":       "http",
+					"port":       int64(8080),
+					"targetPort": int64(8080),
+				},
+				map[string]any{
+					"name":       "reference-admission",
+					"port":       int64(ReferenceAdmissionPort),
+					"targetPort": int64(ReferenceAdmissionPort),
+				},
+			},
 		},
 	})
 }
