@@ -3,6 +3,7 @@ package install
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -61,4 +62,54 @@ func ComponentClasses(ctx context.Context, client dynamic.Interface, artifacts e
 		}
 	}
 	return classes, nil
+}
+
+// ExtensionGroups turns the classes installed components declare into the API
+// groups the control-plane read grant covers, sorted and deduplicated. The
+// kernel group is not an extension group, and core has no declared class
+// (KOSD-C-19).
+func ExtensionGroups(classes []schema.GroupKind) []string {
+	seen := make(map[string]bool, len(classes))
+	groups := make([]string, 0, len(classes))
+	for _, class := range classes {
+		if class.Group == "" || class.Group == api.Group || seen[class.Group] {
+			continue
+		}
+		seen[class.Group] = true
+		groups = append(groups, class.Group)
+	}
+	sort.Strings(groups)
+	return groups
+}
+
+// HasInstalledComponents reports whether an attributed component with a
+// package reference exists. A bootstrap installation has none; it needs no
+// extension read grant and must not wait for a handoff that would be empty.
+func HasInstalledComponents(ctx context.Context, client dynamic.Interface) (bool, error) {
+	if client == nil {
+		return false, nil
+	}
+	plural, ok := api.ResourceName("SystemComponent")
+	if !ok {
+		return false, fmt.Errorf("no resource name for SystemComponent")
+	}
+	list, err := client.Resource(schema.GroupVersionResource{
+		Group: api.Group, Version: "v1beta1", Resource: plural,
+	}).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, fmt.Errorf("list system components: %w", err)
+	}
+	for index := range list.Items {
+		component := &list.Items[index]
+		attribution, err := markers.AttributionOf(component.GetLabels())
+		if err != nil || attribution == markers.AttributionUnmanaged {
+			continue
+		}
+		reference, found, err := unstructured.NestedString(component.Object, "spec", "package", "reference")
+		if err != nil || !found || reference == "" {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }

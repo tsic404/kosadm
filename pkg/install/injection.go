@@ -31,6 +31,9 @@ const (
 	StepControlPlane = "control-plane"
 	// StepReady waits for the control plane to answer.
 	StepReady = "ready"
+	// StepReadGrant writes the control-plane extension read grant from the
+	// kernel's handoff after the control plane is running (KOSD-C-04, KOSD-C-79).
+	StepReadGrant = "read-grant"
 	// StepFirstOwner creates the first Owner and its one-time password (C-54).
 	StepFirstOwner = "first-owner"
 )
@@ -40,7 +43,7 @@ func Steps() []string {
 	return []string{
 		StepProvision, StepNodes, StepPreflight, StepNamespace, StepDefinitions,
 		StepPermissions, StepNodeAgent, StepCredential, StepControlPlane, StepReady,
-		StepFirstOwner,
+		StepReadGrant, StepFirstOwner,
 	}
 }
 

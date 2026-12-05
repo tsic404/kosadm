@@ -125,6 +125,11 @@ type Config struct {
 	// NodeAgentTimeout bounds the wait for the per-node agent; zero selects
 	// DefaultNodeAgentTimeout.
 	NodeAgentTimeout time.Duration
+	// ReadGrantTimeout bounds the wait for the kernel's read-group handoff
+	// after the control plane is created; zero reads the handoff once without
+	// waiting. The delivery sets a positive value, because the kernel publishes
+	// the handoff only after its first install pass (KOSD-C-04, KOSD-C-79).
+	ReadGrantTimeout time.Duration
 	// NoNodeAgentController skips the node-agent rollout wait for a cluster
 	// that runs no controller scheduling DaemonSets, such as an API server on
 	// its own: the status can never report a rollout there. It is false in
@@ -472,6 +477,9 @@ func (i *Installer) runInstall(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := i.runStep(ctx, StepReadGrant, i.grantExtensionReads); err != nil {
+		return err
+	}
 	return i.runStep(ctx, StepFirstOwner, i.createFirstOwner)
 }
 
@@ -662,19 +670,52 @@ func established(crd *apiextensionsv1.CustomResourceDefinition) bool {
 // own namespace (C-04). They live in the cluster the control plane acts on,
 // which is the managed cluster for every form.
 func (i *Installer) createPermissions(ctx context.Context) error {
-	documents, err := Render(i.plan)
+	groups, err := ExistingExtensionGroups(ctx, i.config.Dynamic)
+	if err != nil {
+		return err
+	}
+	plan := i.plan
+	plan.ExtensionGroups = append(append([]string{}, plan.ExtensionGroups...), groups...)
+	documents, err := Render(plan)
 	if err != nil {
 		return err
 	}
 	for _, document := range documents {
 		switch document.GVR.Resource {
-		case "serviceaccounts", "clusterroles", "clusterrolebindings", "roles", "rolebindings":
+		case "clusterroles":
+			if document.Object.GetName() == ControlPlaneName {
+				_, err := i.managed().Dynamic.Resource(document.GVR).Get(ctx, document.Object.GetName(), metav1.GetOptions{})
+				if apierrors.IsNotFound(err) {
+					if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
+						return err
+					}
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if err := applyClusterRoleRules(ctx, i.managed().Dynamic, document); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
+				return err
+			}
+		case "serviceaccounts", "clusterrolebindings", "roles", "rolebindings":
 			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// grantExtensionReads writes the control-plane extension read grant from the
+// running kernel's handoff after the control plane is created (KOSD-C-04,
+// KOSD-C-79). The installation is the only writer of the cluster-scoped grant.
+func (i *Installer) grantExtensionReads(ctx context.Context) error {
+	return GrantExtensionReads(ctx, i.config.Dynamic, i.config.APIExtensions, i.config.Artifacts, i.plan.Namespace, i.config.ReadGrantTimeout)
 }
 
 // createNodeAgent writes the per-node agent into the managed cluster (C-54).

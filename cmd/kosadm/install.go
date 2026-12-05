@@ -309,6 +309,7 @@ func (f installFlags) config(plan install.Plan, clusterClients clients, source i
 		QuietWindow:      f.quietWindow,
 		SettleTimeout:    f.settleTimeout,
 		NodeAgentTimeout: f.nodeAgentTimeout,
+		ReadGrantTimeout: 5 * time.Minute,
 	}
 	if f.auditLog != "" {
 		kinds, err := install.DiscoveryKinds(clusterClients.kube.Discovery())
