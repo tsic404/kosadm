@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
+	"github.com/tsic404/kosd/pkg/provider"
 	"github.com/tsic404/kosd/pkg/state"
 )
 
@@ -72,11 +74,20 @@ func settled(ctx context.Context, client dynamic.Interface, discoveryClient disc
 			if reconciled.Status != metav1.ConditionTrue {
 				return fmt.Sprintf("%s %s is %s=%s", resource.Kind, item.GetName(), api.ConditionReconciled, reconciled.Status), nil
 			}
-			// A non-Reconciled condition that is false reports an unsettled or
-			// failed state; the positive conditions an object carries (verified
-			// package, dependencies met) are true when the object is healthy.
+
+			// A failure condition reports a failure as true; a blockage
+			// condition reports a hold as true and is healthy when false
+			// (C-07, C-47, C-48). Every other condition is a positive claim
+			// that reads true while the object is healthy.
 			for _, condition := range conditions {
-				if condition.Type != api.ConditionReconciled && condition.Status != metav1.ConditionTrue {
+				if condition.Type == api.ConditionReconciled {
+					continue
+				}
+				healthy := metav1.ConditionTrue
+				if slices.Contains(blockageConditions[resource.Kind], condition.Type) {
+					healthy = metav1.ConditionFalse
+				}
+				if condition.Status != healthy {
 					return fmt.Sprintf("%s %s reports %s=%s", resource.Kind, item.GetName(), condition.Type, condition.Status), nil
 				}
 			}
@@ -86,6 +97,15 @@ func settled(ctx context.Context, client dynamic.Interface, discoveryClient disc
 		return reason, err
 	}
 	return pendingClaims(ctx, client, discoveryClient)
+}
+
+// blockageConditions names, per kind, the conditions that report a hold and are
+// healthy when false (C-07, C-47, C-48). The Provider validator writes
+// UpgradeBlocked and DeprovisionBlocked on every object, so a provider that
+// holds nothing reports them false; requiring true would keep the install
+// window open forever on a healthy provider.
+var blockageConditions = map[string][]string{
+	"Provider": {provider.ConditionUpgradeBlocked, provider.ConditionDeprovisionBlocked},
 }
 
 // objectResource is one discovered resource with the kind its objects carry.
