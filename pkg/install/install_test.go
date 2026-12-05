@@ -330,8 +330,8 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 	for _, document := range clusterRoles {
 		if document.Object.GetName() == InstallerServiceAccount {
 			rules := nestedSlice(t, document.Object, "rules")
-			if len(rules) != 2 {
-				t.Fatalf("installer role has %d rules, want the named role write and the object-definition read", len(rules))
+			if len(rules) != 3 {
+				t.Fatalf("installer role has %d rules, want the named role write, the object-definition write and the component read", len(rules))
 			}
 			rule, ok := rules[0].(map[string]any)
 			if !ok {
@@ -339,6 +339,16 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 			}
 			if names := stringsOf(rule["resourceNames"]); len(names) != 1 || names[0] != ControlPlaneName {
 				t.Fatalf("installer role writes %v, want the control-plane role only", rule["resourceNames"])
+			}
+			// The installation writes the object definitions itself, so the
+			// cluster-scoped write sits with the install path, not the control
+			// plane (ADR-046, KOSD-C-04).
+			definitions := rules[1].(map[string]any)
+			if groups := stringsOf(definitions["apiGroups"]); len(groups) != 1 || groups[0] != "apiextensions.k8s.io" {
+				t.Fatalf("definition rule groups = %v", groups)
+			}
+			if verbs := stringsOf(definitions["verbs"]); !containsAll(verbs, "get", "list", "watch", "create", "update", "patch") {
+				t.Fatalf("definition rule verbs = %v, want the read and the definition writes", verbs)
 			}
 			continue
 		}
@@ -641,6 +651,16 @@ func containsString(values []string, want string) bool {
 	return false
 }
 
+// containsAll reports whether values carries every want.
+func containsAll(values []string, want ...string) bool {
+	for _, entry := range want {
+		if !containsString(values, entry) {
+			return false
+		}
+	}
+	return true
+}
+
 // TestInjectionListStopsTwiceAtTheSameStep pins C-58: the same list fails at
 // the same step, and a list naming no step or the same step twice is refused.
 func TestInjectionListStopsTwiceAtTheSameStep(t *testing.T) {
@@ -783,6 +803,38 @@ func TestRenderGrantsControlPlaneExtensionReads(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("control-plane role carries no rule for %v", want)
+	}
+}
+
+// TestRenderReadGrantControllerCarriesThePackageChannel pins the delivery the
+// definition writer needs: the installation's controller reads the same package
+// directory as the control plane, so the definitions it writes come from the
+// installed components' verified packages (ADR-046, KOSD-C-17).
+func TestRenderReadGrantControllerCarriesThePackageChannel(t *testing.T) {
+	documents, err := Render(Plan{Mode: ModeExisting, Owner: "owner"})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	deployment := documentByName(t, documents, "Deployment", InstallerServiceAccount)
+	containers := nestedSlice(t, deployment, "spec", "template", "spec", "containers")
+	if len(containers) != 1 {
+		t.Fatalf("controller workload carries %d containers, want one", len(containers))
+	}
+	container := containers[0].(map[string]any)
+	command := stringsOf(container["command"])
+	if len(command) != 2 || command[1] != "authorize-reads" {
+		t.Fatalf("command = %v, want the authorize mode", command)
+	}
+	if !hasArgument(container, "--packages", PackageDirectory) {
+		t.Fatalf("args = %v, want --packages %s", container["args"], PackageDirectory)
+	}
+	mounts, _ := container["volumeMounts"].([]any)
+	if !hasPackageMount(mounts) {
+		t.Fatalf("volumeMounts = %v, want the package directory read-only", mounts)
+	}
+	volumes := nestedSlice(t, deployment, "spec", "template", "spec", "volumes")
+	if !hasPackageVolume(volumes) {
+		t.Fatalf("volumes = %v, want the host package directory", volumes)
 	}
 }
 

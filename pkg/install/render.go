@@ -136,13 +136,14 @@ func controlPlaneDocuments(plan Plan, labels map[string]any) []Document {
 	}
 }
 
-// readGrantControllerDocuments renders the installation's read-grant
-// controller. The kernel publishes the groups it serves as a namespaced
-// ConfigMap; this controller runs as the installation and writes the control
-// plane's cluster-scoped read grant (KOSD-C-04, KOSD-C-79). It is separate
-// from the control plane: the control-plane identity never writes the grant,
-// and a component loaded after the installation is authorized without another
-// installer run.
+// readGrantControllerDocuments renders the installation's controller. The
+// kernel publishes the groups it serves as a namespaced ConfigMap; this
+// controller runs as the installation, writes the object definitions the
+// installed components declare and writes the control plane's cluster-scoped
+// read grant (ADR-046, KOSD-C-04, KOSD-C-19, KOSD-C-79). It is separate from
+// the control plane: the control-plane identity never writes the grant or a
+// definition, and a component loaded after the installation is defined and
+// authorized without another installer run.
 func readGrantControllerDocuments(plan Plan, labels map[string]any) []Document {
 	return []Document{
 		{
@@ -162,7 +163,13 @@ func readGrantControllerDocuments(plan Plan, labels map[string]any) []Document {
 						"resourceNames": []any{ControlPlaneName},
 						"verbs":         []any{"get", "update", "patch", "escalate"},
 					},
-					rule([]string{"apiextensions.k8s.io"}, []string{"customresourcedefinitions"}, []string{"get", "list", "watch"}),
+					// The installation is the writer of the extension object
+					// definitions (ADR-046); the control-plane identity gains no
+					// cluster-scoped write (KOSD-C-04).
+					rule([]string{"apiextensions.k8s.io"}, []string{"customresourcedefinitions"}, []string{"get", "list", "watch", "create", "update", "patch"}),
+					// The definitions come from the packages the installed
+					// components name, so the controller reads their declarations.
+					rule([]string{api.Group}, []string{"systemcomponents"}, []string{"get", "list", "watch"}),
 				},
 			}),
 		},
@@ -214,7 +221,9 @@ func readGrantControllerDocuments(plan Plan, labels map[string]any) []Document {
 
 // readGrantControllerDeployment runs the control-plane image in the authorize
 // mode. The image carries the controller; the service account carries the
-// grant write.
+// definition and grant writes, and the package directory is mounted read-only
+// because the definitions are built from the installed components' packages
+// (ADR-046).
 func readGrantControllerDeployment(plan Plan, labels map[string]any) *unstructured.Unstructured {
 	selector := map[string]any{"app": InstallerServiceAccount}
 	return object("apps/v1", "Deployment", InstallerServiceAccount, plan.Namespace, map[string]any{
@@ -230,7 +239,17 @@ func readGrantControllerDeployment(plan Plan, labels map[string]any) *unstructur
 						"name":    InstallerServiceAccount,
 						"image":   plan.Image,
 						"command": []any{"/usr/local/bin/kos-control-plane", "authorize-reads"},
-						"args":    []any{"--namespace", plan.Namespace},
+						"args":    []any{"--namespace", plan.Namespace, "--packages", PackageDirectory},
+						"volumeMounts": []any{map[string]any{
+							"name": PackageVolume, "mountPath": PackageDirectory, "readOnly": true,
+						}},
+					}},
+					"volumes": []any{map[string]any{
+						"name": PackageVolume,
+						"hostPath": map[string]any{
+							"path": PackageDirectory,
+							"type": "DirectoryOrCreate",
+						},
 					}},
 				},
 			},
