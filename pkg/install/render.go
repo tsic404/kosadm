@@ -82,6 +82,7 @@ func Render(plan Plan) ([]Document, error) {
 	if plan.Mode != ModeExternal {
 		documents = append(documents, controlPlaneDocuments(plan, labels)...)
 		documents = append(documents, readGrantControllerDocuments(plan, labels)...)
+		documents = append(documents, writeExecutorDocuments(plan, labels)...)
 	}
 	documents = sortedDocuments(documents)
 	return documents, nil
@@ -170,6 +171,18 @@ func readGrantControllerDocuments(plan Plan, labels map[string]any) []Document {
 					// The definitions come from the packages the installed
 					// components name, so the controller reads their declarations.
 					rule([]string{api.Group}, []string{"systemcomponents"}, []string{"get", "list", "watch"}),
+					// The installation also writes the dedicated user-write
+					// grants each install instance needs (ADR-048,
+					// KOSD-C-103). The API server refuses a role that grants
+					// what its writer does not hold unless that writer has
+					// escalate on the role; bind is the same shape for the
+					// binding. Neither rule gives the installation the
+					// extension write itself, and the control plane identity
+					// gains no such rule.
+					rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles", "clusterrolebindings"},
+						[]string{"get", "list", "watch", "create", "update", "patch", "delete", "bind", "escalate"}),
+					rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"},
+						[]string{"get", "list", "watch", "create", "update", "patch", "delete", "bind", "escalate"}),
 				},
 			}),
 		},
@@ -239,7 +252,7 @@ func readGrantControllerDeployment(plan Plan, labels map[string]any) *unstructur
 						"name":    InstallerServiceAccount,
 						"image":   plan.Image,
 						"command": []any{"/usr/local/bin/kos-control-plane", "authorize-reads"},
-						"args":    []any{"--namespace", plan.Namespace, "--packages", PackageDirectory},
+						"args":    installerArguments(plan),
 						"volumeMounts": []any{map[string]any{
 							"name": PackageVolume, "mountPath": PackageDirectory, "readOnly": true,
 						}},
@@ -465,6 +478,7 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":" + strconv.Itoa(ReferenceAdmissionPort),
 		"-audit-log", AuditLogPath,
 		"-token-table-dir", TokenTableDirectory,
+		"-extension-writer-url", "http://" + WriteExecutorName + "." + plan.Namespace + ".svc:" + strconv.Itoa(WriteExecutorPort),
 	}
 	// The database mount comes first: its directory may be a parent of the
 	// package directory, and a parent mounted after its child would hide it.
@@ -738,6 +752,171 @@ func nodeAgentDaemonSet(plan Plan, labels map[string]any) *unstructured.Unstruct
 						"hostPath": map[string]any{"path": "/sys"},
 					}},
 				},
+			},
+		},
+	})
+}
+
+// installerArguments names every approved application namespace so the
+// installation's controller scopes the extension write grants to them
+// (ADM-C-54, KOSD-C-103).
+func installerArguments(plan Plan) []any {
+	args := []any{"--namespace", plan.Namespace, "--packages", PackageDirectory,
+		"--executor-namespace", plan.Namespace}
+	for _, application := range plan.Applications {
+		args = append(args, "--application", application)
+	}
+	return args
+}
+
+// writeExecutorDocuments renders the independent identity that submits
+// extension-class user writes (ADR-048): its account, the two cluster facts it
+// reads (the installed components and the caller's token review), the workload
+// and the service the control plane calls. The workload reads the control-plane
+// database and the package directory read-only: it verifies sessions and
+// declarations itself, and it holds no other cluster write.
+func writeExecutorDocuments(plan Plan, labels map[string]any) []Document {
+	documents := []Document{
+		{
+			GVR: schema.GroupVersionResource{Version: "v1", Resource: "serviceaccounts"},
+			Object: object("v1", "ServiceAccount", WriteExecutorServiceAccount, plan.Namespace, map[string]any{
+				"metadata": map[string]any{"labels": labels},
+			}),
+		},
+		{
+			GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"},
+			Object: object("rbac.authorization.k8s.io/v1", "ClusterRole", WriteExecutorServiceAccount, "", map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"rules": []any{
+					// The executor authenticates the control plane as its caller.
+					rule([]string{"authentication.k8s.io"}, []string{"tokenreviews"}, []string{"create"}),
+					// It reads the installed components to verify the
+					// declaration and install instance a write is bound to.
+					rule([]string{api.Group}, []string{"systemcomponents"}, []string{"get", "list", "watch"}),
+				},
+			}),
+		},
+		{
+			GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"},
+			Object: object("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", WriteExecutorServiceAccount, "", map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"roleRef": map[string]any{
+					"apiGroup": "rbac.authorization.k8s.io",
+					"kind":     "ClusterRole",
+					"name":     WriteExecutorServiceAccount,
+				},
+				"subjects": []any{map[string]any{
+					"kind":      "ServiceAccount",
+					"name":      WriteExecutorServiceAccount,
+					"namespace": plan.Namespace,
+				}},
+			}),
+		},
+		{
+			GVR:    schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+			Object: writeExecutorDeployment(plan, labels),
+		},
+		{
+			GVR: schema.GroupVersionResource{Version: "v1", Resource: "services"},
+			Object: object("v1", "Service", WriteExecutorName, plan.Namespace, map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"spec": map[string]any{
+					"selector": map[string]any{"app": WriteExecutorName},
+					"ports": []any{map[string]any{
+						"name":       "http",
+						"port":       int64(WriteExecutorPort),
+						"targetPort": int64(WriteExecutorPort),
+					}},
+				},
+			}),
+		},
+	}
+	return documents
+}
+
+// writeExecutorDeployment runs the executor mode of the control-plane image.
+// The database volume is mounted read-only because the executor verifies
+// sessions and must not be able to create one (KOSD-C-104); the package volume
+// supplies the declarations it verifies (KOSD-C-103).
+func writeExecutorDeployment(plan Plan, labels map[string]any) *unstructured.Unstructured {
+	selector := map[string]any{"app": WriteExecutorName}
+	args := []any{
+		"write-executor",
+		"--namespace", plan.Namespace,
+		"--packages", PackageDirectory,
+		"--address", ":" + strconv.Itoa(WriteExecutorPort),
+		"--caller-account", "system:serviceaccount:" + plan.Namespace + ":" + ControlPlaneServiceAccount,
+	}
+	mounts := []any{map[string]any{
+		"name": PackageVolume, "mountPath": PackageDirectory, "readOnly": true,
+	}}
+	volumes := []any{map[string]any{
+		"name": PackageVolume,
+		"hostPath": map[string]any{
+			"path": PackageDirectory,
+			"type": "DirectoryOrCreate",
+		},
+	}}
+	if plan.Database != nil {
+		directory := filepath.Dir(plan.Database.Path)
+		args = append(args, "--database", plan.Database.Path)
+		mounts = append(mounts, map[string]any{
+			"name": DatabaseVolume, "mountPath": directory, "readOnly": true,
+		})
+		volumes = append(volumes, map[string]any{
+			"name": DatabaseVolume,
+			"hostPath": map[string]any{
+				"path": directory,
+				"type": "Directory",
+			},
+		})
+	}
+	for _, application := range plan.Applications {
+		args = append(args, "--application", application)
+	}
+	container := map[string]any{
+		"name":         WriteExecutorName,
+		"image":        plan.Image,
+		"command":      []any{"/usr/local/bin/kos-control-plane"},
+		"args":         args,
+		"volumeMounts": mounts,
+		"ports":        []any{map[string]any{"containerPort": int64(WriteExecutorPort)}},
+	}
+	if plan.Database != nil {
+		container["securityContext"] = map[string]any{
+			"runAsUser":  plan.Database.Owner.UID,
+			"runAsGroup": plan.Database.Owner.GID,
+		}
+	}
+	podSpec := map[string]any{
+		"serviceAccountName": WriteExecutorServiceAccount,
+		"containers":         []any{container},
+		"volumes":            volumes,
+	}
+	if plan.Database != nil && plan.Database.Node != "" {
+		podSpec["affinity"] = map[string]any{
+			"nodeAffinity": map[string]any{
+				"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{
+					"nodeSelectorTerms": []any{map[string]any{
+						"matchFields": []any{map[string]any{
+							"key":      "metadata.name",
+							"operator": "In",
+							"values":   []any{plan.Database.Node},
+						}},
+					}},
+				},
+			},
+		}
+	}
+	return object("apps/v1", "Deployment", WriteExecutorName, plan.Namespace, map[string]any{
+		"metadata": map[string]any{"labels": labels},
+		"spec": map[string]any{
+			"replicas": int64(1),
+			"selector": map[string]any{"matchLabels": selector},
+			"strategy": map[string]any{"type": "Recreate"},
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": selector},
+				"spec":     podSpec,
 			},
 		},
 	})

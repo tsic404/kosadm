@@ -114,8 +114,12 @@ github.com/stretchr/objx v0.5.3/go.mod h1:rDQraq+vQZU7Fde9LOZLr8Tax6zZvy4kuNKF+Q
 github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-github.com/tsic404/kosd v0.0.0-20261202234956-fb4692f9aa6a h1:ZuAw6OkRYgQ1x0EGJq+evzzFtieRgs2SgkxvarsLaqU=
-github.com/tsic404/kosd v0.0.0-20261202234956-fb4692f9aa6a/go.mod h1:8hgkiA01Hp2cayICYRIIQQ0W5ho8MU7dvFNasF+2/3M=
+github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97 h1:041VpWlok4VZPOFcAkScxUUfkhiDA/xLvFyNIC/3wYs=
+github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97/go.mod h1:8XFF1Ad9c8qk4V73jMF+b8Iln3CQKIsTACRnyBUhBE0=
+github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55 h1:S98BUNxuExyT2ujyH64uVrJNUvrLWTJIBeDnyngP1hI=
+github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55/go.mod h1:GkxpkqQ4UsRHQ/hERkBFRLV8/LzlHmQe0omkVWS+ZI4=
+github.com/tsic404/kosd v0.0.0-20261206121152-007fc8577549 h1:zf1n5W4HnnV9y3cX+4Q//hgcszEbwEF5s+ta7nTGOT4=
+github.com/tsic404/kosd v0.0.0-20261206121152-007fc8577549/go.mod h1:O6L4x69hL57Ayuh99dBN6KV1fWfG6046T8RrysWBwbY=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

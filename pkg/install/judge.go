@@ -9,6 +9,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
 )
 
@@ -143,6 +144,13 @@ func (j Judgement) allowed(ref v1beta1.ObjectRef, verb string, extensionKinds ma
 	// snapshot was created and removed by this run, so its attribution is gone
 	// and the name is what is left.
 	if ref.Kind == "ClusterRole" || ref.Kind == "ClusterRoleBinding" {
+		// The installation's controller writes one dedicated grant per
+		// installed component and namespace-scope (ADR-048, KOSD-C-103). It is
+		// admitted only in the shape the renderer defines: attributed, named
+		// with the grant prefix, bound to the executor alone.
+		if strings.HasPrefix(ref.Name, extension.WriteGrantPrefix) {
+			return j.dedicatedWriteGrant(ref, true)
+		}
 		if serviceAccount, rendered := renderedClusterPermissions[ref.Name]; rendered {
 			state, found := j.stateOf(ref)
 			if !found {
@@ -163,6 +171,9 @@ func (j Judgement) allowed(ref v1beta1.ObjectRef, verb string, extensionKinds ma
 	// grant cluster rights wherever it can write (C-15). Any other Role or
 	// RoleBinding falls through to the attribution rule, which is how an
 	// extension controller's rendered permissions stay whitelisted.
+	if (ref.Kind == "Role" || ref.Kind == "RoleBinding") && strings.HasPrefix(ref.Name, extension.WriteGrantPrefix) {
+		return j.dedicatedWriteGrant(ref, false)
+	}
 	if (ref.Kind == "Role" || ref.Kind == "RoleBinding") && ref.Name == ControlPlaneName {
 		return j.allowedNamespacedPermission(ref, verb)
 	}
@@ -179,12 +190,104 @@ func (j Judgement) allowed(ref v1beta1.ObjectRef, verb string, extensionKinds ma
 	return true
 }
 
+// dedicatedWriteGrant admits one extension user-write grant the installation's
+// controller created (ADR-048, KOSD-C-103): a role names only extension groups
+// with the one-object write verbs, and a binding points at that role and binds
+// exactly the executor identity.
+func (j Judgement) dedicatedWriteGrant(ref v1beta1.ObjectRef, cluster bool) bool {
+	if !strings.HasPrefix(ref.Name, extension.WriteGrantPrefix) {
+		return false
+	}
+	if !cluster && !j.grantedNamespaces[ref.Namespace] {
+		return false
+	}
+	state, found := j.stateOf(ref)
+	if !found {
+		return false
+	}
+	if state.Labels[markers.ManagedBy] == "" || state.Labels[extension.WriteGrantLabel] == "" {
+		return false
+	}
+	scope := extension.WriteGrantNamespaced
+	roleKind := "Role"
+	if cluster {
+		scope = extension.WriteGrantCluster
+		roleKind = "ClusterRole"
+	}
+	if state.Labels[extension.WriteGrantScopeLabel] != scope {
+		return false
+	}
+	switch ref.Kind {
+	case "Role", "ClusterRole":
+		return dedicatedGrantRules(state.Fields)
+	default:
+		return state.Fields["roleRef.apiGroup"] == "rbac.authorization.k8s.io" &&
+			state.Fields["roleRef.kind"] == roleKind &&
+			state.Fields["roleRef.name"] == ref.Name &&
+			state.Fields["subjects"] == "array[1]" &&
+			state.Fields["subjects[0].kind"] == "ServiceAccount" &&
+			state.Fields["subjects[0].name"] == WriteExecutorServiceAccount &&
+			state.Fields["subjects[0].namespace"] == j.Namespace
+	}
+}
+
+// dedicatedGrantRules holds one dedicated grant to the exact extension scope:
+// every rule names one extension group and one resource, and its verbs stay
+// within the one-object user write. No wildcard and no core or kernel group.
+func dedicatedGrantRules(fields map[string]string) bool {
+	count := len(fields["rules"])
+	if count == 0 {
+		return false
+	}
+	total := -1
+	if raw, ok := fields["rules"]; ok && strings.HasPrefix(raw, "array[") {
+		if _, err := fmt.Sscanf(raw, "array[%d]", &total); err != nil || total < 1 {
+			return false
+		}
+	}
+	if total < 1 {
+		return false
+	}
+	for index := 0; index < total; index++ {
+		prefix := fmt.Sprintf("rules[%d].", index)
+		if groups := fields[prefix+"apiGroups"]; groups != "array[1]" {
+			return false
+		}
+		group := fields[prefix+"apiGroups[0]"]
+		if group == "" || group == api.Group || !strings.Contains(group, ".") {
+			return false
+		}
+		if resources := fields[prefix+"resources"]; resources != "array[1]" {
+			return false
+		}
+		verbs := fields[prefix+"verbs"]
+		if !strings.HasPrefix(verbs, "array[") || strings.Contains(verbs, "0]") {
+			return false
+		}
+		verbCount := 0
+		fmt.Sscanf(verbs, "array[%d]", &verbCount)
+		if verbCount == 0 {
+			return false
+		}
+		for verbIndex := 0; verbIndex < verbCount; verbIndex++ {
+			verb := fields[fmt.Sprintf("rules[%d].verbs[%d]", index, verbIndex)]
+			switch verb {
+			case "create", "update", "delete", "patch":
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // renderedClusterPermissions maps a rendered cluster-scoped permission to the
 // service account it authorizes (C-54).
 var renderedClusterPermissions = map[string]string{
-	ControlPlaneName:        ControlPlaneServiceAccount,
-	NodeAgentName:           NodeAgentServiceAccount,
-	InstallerServiceAccount: InstallerServiceAccount,
+	ControlPlaneName:            ControlPlaneServiceAccount,
+	NodeAgentName:               NodeAgentServiceAccount,
+	InstallerServiceAccount:     InstallerServiceAccount,
+	WriteExecutorServiceAccount: WriteExecutorServiceAccount,
 }
 
 // renderedClusterPermission checks one rendered cluster-scoped permission a

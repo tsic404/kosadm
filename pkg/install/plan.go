@@ -29,6 +29,14 @@ const (
 	NodeAgentName = "kos-node"
 	// NodeAgentServiceAccount is the identity the node agent runs as.
 	NodeAgentServiceAccount = "kos-node"
+	// WriteExecutorName is the extension executor's workload and service.
+	WriteExecutorName = "kos-extension-writer"
+	// WriteExecutorServiceAccount is the executor's identity: the only one the
+	// installation binds the dedicated extension write grants to (ADR-048).
+	WriteExecutorServiceAccount = "kos-extension-writer"
+	// WriteExecutorPort is where the executor accepts one write inside the
+	// cluster.
+	WriteExecutorPort = 9444
 	// DefaultImage is the control-plane image a plan that names none renders.
 	// It is pinned rather than floating, so an installation is reproducible.
 	DefaultImage = "ghcr.io/tsic404/kos-control-plane:v0.1.0"
