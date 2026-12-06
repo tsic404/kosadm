@@ -73,6 +73,8 @@ func runInstall(args []string, out io.Writer) error {
 		Applications:   flags.applications,
 		Image:          flags.image,
 		NodeAgentImage: flags.nodeAgentImage,
+		BackupImage:    flags.backupImage,
+		BackupRoot:     flags.backupRoot,
 	}
 	accounts, closeAccounts, err := openAccounts(ctx, flags.identityDatabase)
 	if err != nil {
@@ -218,6 +220,8 @@ func runBootstrap(args []string, out io.Writer) error {
 		Applications:   flags.applications,
 		Image:          flags.image,
 		NodeAgentImage: flags.nodeAgentImage,
+		BackupImage:    flags.backupImage,
+		BackupRoot:     flags.backupRoot,
 	}, flags.identityDatabase, node)
 	if err != nil {
 		return err

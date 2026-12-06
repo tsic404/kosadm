@@ -395,6 +395,10 @@ func namespaceRole(plan Plan, namespace string, labels map[string]any) *unstruct
 				"configmaps", "endpoints", "events", "persistentvolumeclaims", "pods", "pods/log",
 				"secrets", "services",
 			}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+			// The terminal executor opens a session into one container through
+			// the exec subresource (ADR-043); that subresource needs its own
+			// grant, and a session only creates one (KOSD-C-90).
+			rule([]string{""}, []string{"pods/exec"}, []string{"create"}),
 			rule([]string{"apps"}, []string{"deployments", "statefulsets", "daemonsets", "replicasets"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
 			rule([]string{"batch"}, []string{"jobs", "cronjobs"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
 			rule([]string{"networking.k8s.io"}, []string{"ingresses"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
@@ -468,6 +472,14 @@ func clusterRoleBinding(plan Plan, labels map[string]any) *unstructured.Unstruct
 // filesystem, so the workload is pinned to the node holding the file. A plan
 // that seeded none keeps the image's own database: it renders no delivery, so
 // no claim has to be provisioned before the workload can start.
+//
+// Every form carries the terminal executor and the backup root. ADR-043 puts
+// Pod session execution on the control plane, so the workload always names the
+// kubernetes executor; the node assertion stays off, because root@node can
+// read the control plane's credentials and KOSD-C-93 refuses what it cannot
+// isolate. The backup root is another hostPath: the worker reaches the volume
+// data it copies and writes its runs under it, and the init container hands it
+// to the account the workload runs as (KOSD-C-41, KOSD-C-42).
 func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unstructured {
 	selector := map[string]any{"app": ControlPlaneName}
 	mounts := []any{}
@@ -479,6 +491,10 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		"-audit-log", AuditLogPath,
 		"-token-table-dir", TokenTableDirectory,
 		"-extension-writer-url", "http://" + WriteExecutorName + "." + plan.Namespace + ".svc:" + strconv.Itoa(WriteExecutorPort),
+		// Pod session execution runs on the control plane (ADR-043): without
+		// an executor the process answers every session with
+		// terminal_executor_unavailable (KOSD-C-90, KOSD-C-93).
+		"-terminal-executor", TerminalExecutorKubernetes,
 	}
 	// The database mount comes first: its directory may be a parent of the
 	// package directory, and a parent mounted after its child would hide it.
@@ -503,6 +519,26 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		// differs from its label, which is exactly the node it must reach.
 		pinnedNode = plan.Database.Node
 	}
+	// The backup root is mounted after the database and before the package
+	// directory: the worker reads the volume data under it and writes its runs
+	// there, and a root that is a parent of the package directory has to be
+	// mounted first for the read-only package mount to stay reachable
+	// (KOSD-C-41, KOSD-C-42).
+	mounts = append(mounts, map[string]any{
+		"name":      BackupVolume,
+		"mountPath": plan.BackupRoot,
+	})
+	volumes = append(volumes, map[string]any{
+		"name": BackupVolume,
+		"hostPath": map[string]any{
+			"path": plan.BackupRoot,
+			"type": "DirectoryOrCreate",
+		},
+	})
+	if plan.BackupImage != "" {
+		args = append(args, "-backup-image", plan.BackupImage)
+	}
+	args = append(args, "-backup-root", plan.BackupRoot)
 	mounts = append(mounts,
 		map[string]any{
 			"name":      PackageVolume,
@@ -582,22 +618,31 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		"securityContext":    map[string]any{"fsGroup": ControlPlaneGroup},
 		"initContainers": []any{map[string]any{
 			// fsGroup does not change a hostPath's owner, so the kubelet would
-			// leave the token directory owned by root and the unprivileged
-			// process could not publish the table. The init container hands the
-			// directory to the account the workload runs as before it starts.
-			// It stays world-traversable and the table is world-readable: the
-			// data plane mounts the same directory under another account and
-			// reads the table without being the owner (KOSD-C-14, KOSD-C-85).
-			"name":  "prepare-app-tokens",
+			// leave the token and backup directories owned by root, and the
+			// unprivileged process could neither publish the table nor write a
+			// backup run. The init container hands both to the account the
+			// workload runs as before it starts. The token directory stays
+			// world-traversable and the table world-readable: the data plane
+			// mounts the same directory under another account and reads the
+			// table without being the owner (KOSD-C-14, KOSD-C-85, KOSD-C-41).
+			"name":  "prepare-host-directories",
 			"image": plan.Image,
 			"command": []any{"/bin/sh", "-c",
 				"mkdir -p " + TokenTableDirectory + " && chown " + tokenOwner + " " + TokenTableDirectory +
-					" && chmod 0755 " + TokenTableDirectory},
+					" && chmod 0755 " + TokenTableDirectory +
+					" && mkdir -p " + plan.BackupRoot + " && chown " + tokenOwner + " " + plan.BackupRoot +
+					" && chmod 0755 " + plan.BackupRoot},
 			"securityContext": map[string]any{"runAsUser": int64(0)},
-			"volumeMounts": []any{map[string]any{
-				"name":      TokenTableVolume,
-				"mountPath": TokenTableDirectory,
-			}},
+			"volumeMounts": []any{
+				map[string]any{
+					"name":      TokenTableVolume,
+					"mountPath": TokenTableDirectory,
+				},
+				map[string]any{
+					"name":      BackupVolume,
+					"mountPath": plan.BackupRoot,
+				},
+			},
 		}},
 		"containers": []any{container},
 		"volumes":    volumes,

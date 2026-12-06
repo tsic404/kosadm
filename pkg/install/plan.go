@@ -1,6 +1,7 @@
 package install
 
 import (
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -92,6 +93,18 @@ const (
 	TokenTableDirectory = "/var/lib/kos/app-tokens"
 	// TokenTableVolume is the workload volume that carries that directory.
 	TokenTableVolume = "app-tokens"
+
+	// DefaultBackupRoot is the host directory an installation reserves for
+	// backups: the backup worker reaches the volume data it copies under it
+	// and a policy that names no target writes its runs there (KOSD-C-41,
+	// KOSD-C-42).
+	DefaultBackupRoot = "/var/lib/kosd/backup"
+	// BackupVolume is the workload volume that carries that directory.
+	BackupVolume = "backup"
+	// TerminalExecutorKubernetes is the executor every installation renders:
+	// ADR-043 puts Pod session execution on the control plane, and the kernel
+	// leaves every session unavailable without it.
+	TerminalExecutorKubernetes = "kubernetes"
 	// ReferenceAdmissionAddress is where the control plane serves reference
 	// admission beside the API.
 	ReferenceAdmissionAddress = ":9443"
@@ -184,6 +197,13 @@ type Plan struct {
 	// NodeAgentImage is the node-agent image; empty selects
 	// DefaultNodeAgentImage.
 	NodeAgentImage string
+	// BackupImage is the digest-pinned image the backup component's schedule
+	// job runs (KOSD-C-41). Empty leaves the kernel's default of none, which
+	// blocks every policy; a reference without its digest is refused.
+	BackupImage string
+	// BackupRoot is the host directory the backup worker reaches volume data
+	// under and writes its runs to; empty selects DefaultBackupRoot.
+	BackupRoot string
 	// Managed is how the control plane reaches the managed cluster; the
 	// external form requires it and the other forms leave it empty.
 	Managed ManagedEndpoint
@@ -246,6 +266,17 @@ func (p Plan) Normalize() (Plan, error) {
 	if p.NodeAgentImage == "" {
 		p.NodeAgentImage = DefaultNodeAgentImage
 	}
+	if p.BackupRoot == "" {
+		p.BackupRoot = DefaultBackupRoot
+	}
+	if err := validateBackupRoot(p); err != nil {
+		return Plan{}, err
+	}
+	if p.BackupImage != "" {
+		if err := validateBackupImage(p.BackupImage); err != nil {
+			return Plan{}, err
+		}
+	}
 	if p.Database != nil {
 		if p.Database.Path == "" {
 			return Plan{}, fmt.Errorf("the database delivery names no file")
@@ -303,6 +334,49 @@ func (p Plan) Normalize() (Plan, error) {
 	sort.Strings(groups)
 	p.ExtensionGroups = groups
 	return p, nil
+}
+
+// validateBackupRoot refuses a backup root the workload cannot mount. The
+// directory is a hostPath the workload mounts writable, so it has to stay
+// reachable beside the read-only directories it may nest under and beside the
+// database the workload serves (KOSD-C-41, KOSD-C-42).
+func validateBackupRoot(plan Plan) error {
+	if !filepath.IsAbs(plan.BackupRoot) {
+		return fmt.Errorf("backup root %q must be an absolute path: the workload mounts it by the same path it is written", plan.BackupRoot)
+	}
+	for _, directory := range []string{PackageDirectory, AuditDirectory, TokenTableDirectory} {
+		if plan.BackupRoot == directory || strings.HasPrefix(plan.BackupRoot, directory+"/") {
+			return fmt.Errorf("backup root %q is inside the mounted directory %s: the read-only mount hides it", plan.BackupRoot, directory)
+		}
+	}
+	if plan.Database != nil {
+		directory := filepath.Dir(plan.Database.Path)
+		switch {
+		case plan.BackupRoot == directory:
+			return fmt.Errorf("backup root %q is the control-plane database directory %s: the workload mounts both", plan.BackupRoot, directory)
+		case strings.HasPrefix(directory, plan.BackupRoot+"/"):
+			return fmt.Errorf("backup root %q contains the control-plane database directory %s: the backup mount would hide it", plan.BackupRoot, directory)
+		}
+	}
+	return nil
+}
+
+// validateBackupImage refuses a backup component reference the schedule job
+// cannot reproduce: the image has to carry its own sha256 digest, because a
+// mutable tag makes the scheduled run non-reproducible (KOSD-C-41).
+func validateBackupImage(image string) error {
+	index := strings.Index(image, "@sha256:")
+	if index <= 0 {
+		return fmt.Errorf("backup component image %q must be pinned by sha256 digest, not a mutable tag", image)
+	}
+	sum := image[index+len("@sha256:"):]
+	if len(sum) != 64 {
+		return fmt.Errorf("backup component image %q carries a sha256 digest of %d characters, want 64", image, len(sum))
+	}
+	if _, err := hex.DecodeString(sum); err != nil {
+		return fmt.Errorf("backup component image %q carries a sha256 digest that is not hexadecimal", image)
+	}
+	return nil
 }
 
 // Commitment is what an installation promises about availability (C-54, F13).
