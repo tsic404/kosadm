@@ -324,14 +324,14 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 		t.Fatalf("render: %v", err)
 	}
 	clusterRoles := documentsOfKind(documents, "ClusterRole")
-	if len(clusterRoles) != 3 {
-		t.Fatalf("rendered %d cluster roles, want one for the control plane, one for the node agent and one for the read-grant controller", len(clusterRoles))
+	if len(clusterRoles) != 4 {
+		t.Fatalf("rendered %d cluster roles, want the control plane, the node agent, the read-grant controller and the extension executor", len(clusterRoles))
 	}
 	for _, document := range clusterRoles {
 		if document.Object.GetName() == InstallerServiceAccount {
 			rules := nestedSlice(t, document.Object, "rules")
-			if len(rules) != 3 {
-				t.Fatalf("installer role has %d rules, want the named role write, the object-definition write and the component read", len(rules))
+			if len(rules) != 5 {
+				t.Fatalf("installer role has %d rules, want the named role write, the object-definition write, the component read and the two extension grant writes", len(rules))
 			}
 			rule, ok := rules[0].(map[string]any)
 			if !ok {
@@ -350,6 +350,15 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 			if verbs := stringsOf(definitions["verbs"]); !containsAll(verbs, "get", "list", "watch", "create", "update", "patch") {
 				t.Fatalf("definition rule verbs = %v, want the read and the definition writes", verbs)
 			}
+			// The installation is also the writer of the dedicated extension
+			// user-write grants, so the bind verb sits here and not with the
+			// control plane (ADR-048, KOSD-C-103).
+			for _, index := range []int{3, 4} {
+				grant := rules[index].(map[string]any)
+				if verbs := stringsOf(grant["verbs"]); !containsAll(verbs, "create", "update", "delete", "bind", "escalate") {
+					t.Fatalf("grant rule %d verbs = %v, want the grant writes, bind and escalate", index, verbs)
+				}
+			}
 			continue
 		}
 		for _, raw := range nestedSlice(t, document.Object, "rules") {
@@ -357,6 +366,12 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 			groups := stringsOf(rule["apiGroups"])
 			verbs := stringsOf(rule["verbs"])
 			if containsString(groups, api.Group) {
+				continue
+			}
+			if document.Object.GetName() == WriteExecutorServiceAccount &&
+				containsString(groups, "authentication.k8s.io") {
+				// The executor authenticates its caller's token; that is not a
+				// cluster-data write (ADR-048).
 				continue
 			}
 			if document.Object.GetName() == ControlPlaneName &&
@@ -568,10 +583,11 @@ func TestRenderDeliversTheThreeArtifacts(t *testing.T) {
 			}
 		}
 		if mode != ModeExternal {
-			if len(documentsOfKind(documents, "Deployment")) != 2 {
-				t.Fatalf("%s render carries %d deployments, want the control plane and the read-grant controller", mode, len(documentsOfKind(documents, "Deployment")))
+			if len(documentsOfKind(documents, "Deployment")) != 3 {
+				t.Fatalf("%s render carries %d deployments, want the control plane, the read-grant controller and the extension executor", mode, len(documentsOfKind(documents, "Deployment")))
 			}
 			documentByName(t, documents, "Deployment", InstallerServiceAccount)
+			documentByName(t, documents, "Deployment", WriteExecutorName)
 		}
 	}
 }

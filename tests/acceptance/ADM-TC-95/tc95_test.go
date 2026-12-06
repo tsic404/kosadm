@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
+	kossettings "github.com/tsic404/kos-settings/pkg/kossettings"
 	"github.com/tsic404/kosadm/pkg/install"
 	"github.com/tsic404/kosadm/pkg/maintenance"
 	"github.com/tsic404/kosadm/pkg/upgrade"
@@ -36,7 +37,6 @@ import (
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/reconcile"
-	"github.com/tsic404/kosd/pkg/settings/kossettings"
 )
 
 const (
