@@ -46,6 +46,11 @@ Usage:
 The platform form reads the release the same way an installation does:
   --definitions <dir>        directory of the release's object definition manifests
   --image <image>            control-plane image of the release
+  --backup-image <ref>        backup component image of the release, pinned by
+                             sha256 digest; empty leaves the kernel's default
+                             of none
+  --backup-root <dir>         host directory the backup worker reaches volume
+                             data under; empty selects the pinned default
   --node <name>              node the upgrade takes out; repeatable
   --version <version>        version the nodes report when the operator finished them
   --downtime <duration>      declared per-node downtime estimate, for example 15m
@@ -95,6 +100,8 @@ type platformFlags struct {
 	owner                  string
 	image                  string
 	nodeAgentImage         string
+	backupImage            string
+	backupRoot             string
 	identityDatabase       string
 	controlPlaneNode       string
 	nodes                  repeated
@@ -123,6 +130,10 @@ func (f *platformFlags) register(set *flag.FlagSet) {
 	set.StringVar(&f.image, "image", "", "control-plane image of the release; empty selects the pinned default")
 	set.StringVar(&f.nodeAgentImage, "node-agent-image", "",
 		"node-agent image of the release; empty selects the pinned default")
+	set.StringVar(&f.backupImage, "backup-image", "",
+		"backup component image of the release, pinned by sha256 digest; empty leaves the kernel's default of none")
+	set.StringVar(&f.backupRoot, "backup-root", "",
+		"host directory the backup worker reaches volume data under and writes its runs to; empty selects the pinned default")
 	f.packages = assignments{}
 	set.StringVar(&f.identityDatabase, "identity-database", "",
 		"control-plane database the maintenance records go to, read on this host; required with --node; empty keeps the database the installation delivered")
@@ -185,6 +196,8 @@ func (f *platformFlags) plan(endpoint func() (install.ManagedEndpoint, error)) (
 		Owner:          f.owner,
 		Image:          f.image,
 		NodeAgentImage: f.nodeAgentImage,
+		BackupImage:    f.backupImage,
+		BackupRoot:     f.backupRoot,
 	}
 	// An upgrade rewrites the workload, so it has to keep the database delivery
 	// the installation put there: rendering without it would point the control

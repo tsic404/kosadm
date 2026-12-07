@@ -58,6 +58,13 @@ mounts that same file into the control plane, so the printed password signs in:
 The install window (C-15) is measured from the API server audit log:
   --audit-log <path>         the API server's audit log; without it the
                              installation reports the window as unmeasured
+
+The control plane executes Pod terminal sessions, and the installation gives
+the backup worker a host directory its policies write to:
+  --backup-image <ref>       digest-pinned backup component image a schedule
+                             job runs; a policy cannot run without one
+  --backup-root <dir>        host directory the backup worker reaches volume
+                             data under; empty selects /var/lib/kosd/backup
 `)
 }
 
@@ -112,6 +119,8 @@ type installFlags struct {
 	applications     repeated
 	image            string
 	nodeAgentImage   string
+	backupImage      string
+	backupRoot       string
 	auditLog         string
 	injections       string
 	quietWindow      time.Duration
@@ -137,6 +146,10 @@ func (f *installFlags) register(set *flag.FlagSet) {
 	set.StringVar(&f.image, "image", "", "control-plane image; empty selects the pinned default")
 	set.StringVar(&f.nodeAgentImage, "node-agent-image", "",
 		"node-agent image; empty selects the pinned default")
+	set.StringVar(&f.backupImage, "backup-image", "",
+		"digest-pinned backup component image a backup schedule runs; empty leaves the kernel's default of none, which blocks every policy")
+	set.StringVar(&f.backupRoot, "backup-root", "",
+		"host directory the backup worker reaches volume data under and writes its runs to; empty selects the pinned default")
 	set.StringVar(&f.auditLog, "audit-log", "",
 		"API server audit log; without it the install window is reported unmeasured")
 	set.StringVar(&f.injections, "inject", "",
