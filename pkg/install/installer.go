@@ -702,7 +702,8 @@ func (i *Installer) createPermissions(ctx context.Context) error {
 			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
 				return err
 			}
-		case "serviceaccounts", "clusterrolebindings", "roles", "rolebindings":
+		case "serviceaccounts", "clusterrolebindings", "roles", "rolebindings",
+			"secrets", "configmaps", "deployments", "services":
 			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
 				return err
 			}

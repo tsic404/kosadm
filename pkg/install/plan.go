@@ -19,8 +19,6 @@ const (
 	// DefaultNamespace is the namespace an installation creates for itself. An
 	// application's declared namespace is never created by installation (C-54).
 	DefaultNamespace = api.SystemNamespace
-	// ControlPlaneName is the control-plane workload and its service.
-	ControlPlaneName = "kos-control-plane"
 	// InstallerServiceAccount is the identity the install and uninstall run as.
 	InstallerServiceAccount = "kos-installer"
 	// ControlPlaneServiceAccount is the identity the control plane runs as.
