@@ -330,8 +330,19 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 	for _, document := range clusterRoles {
 		if document.Object.GetName() == InstallerServiceAccount {
 			rules := nestedSlice(t, document.Object, "rules")
-			if len(rules) != 5 {
-				t.Fatalf("installer role has %d rules, want the named role write, the object-definition write, the component read and the two extension grant writes", len(rules))
+			// The named role write, the object-definition write, the component
+			// read, the four grant writes (roles, rolebindings, clusterroles,
+			// clusterrolebindings) and the permission check the backend
+			// registration needs (ADR-051, KOSD-C-107).
+			if len(rules) != 8 {
+				t.Fatalf("installer role has %d rules, want the named role write, the object-definition write, the component read, the four grant writes and the permission check", len(rules))
+			}
+			check := rules[7].(map[string]any)
+			if groups := stringsOf(check["apiGroups"]); len(groups) != 1 || groups[0] != "authorization.k8s.io" {
+				t.Fatalf("permission-check rule groups = %v", groups)
+			}
+			if verbs := stringsOf(check["verbs"]); len(verbs) != 1 || verbs[0] != "create" {
+				t.Fatalf("permission-check verbs = %v", verbs)
 			}
 			rule, ok := rules[0].(map[string]any)
 			if !ok {
@@ -351,12 +362,21 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 				t.Fatalf("definition rule verbs = %v, want the read and the definition writes", verbs)
 			}
 			// The installation is also the writer of the dedicated extension
-			// user-write grants, so the bind verb sits here and not with the
-			// control plane (ADR-048, KOSD-C-103).
-			for _, index := range []int{3, 4} {
+			// user-write grants (ADR-048, KOSD-C-103). bind and escalate sit on
+			// the role rows only; the binding rows carry the write verbs
+			// (ADR-051, KOSD-C-115).
+			for _, index := range []int{3, 5} {
 				grant := rules[index].(map[string]any)
 				if verbs := stringsOf(grant["verbs"]); !containsAll(verbs, "create", "update", "delete", "bind", "escalate") {
 					t.Fatalf("grant rule %d verbs = %v, want the grant writes, bind and escalate", index, verbs)
+				}
+			}
+			for _, index := range []int{4, 6} {
+				grant := rules[index].(map[string]any)
+				if verbs := stringsOf(grant["verbs"]); !containsAll(verbs, "create", "update", "delete") {
+					t.Fatalf("binding rule %d verbs = %v, want the grant writes", index, verbs)
+				} else if containsAny(verbs, "bind", "escalate") {
+					t.Fatalf("binding rule %d verbs = %v, want neither bind nor escalate", index, verbs)
 				}
 			}
 			continue
@@ -668,6 +688,15 @@ func containsString(values []string, want string) bool {
 }
 
 // containsAll reports whether values carries every want.
+func containsAny(values []string, want ...string) bool {
+	for _, entry := range want {
+		if containsString(values, entry) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsAll(values []string, want ...string) bool {
 	for _, entry := range want {
 		if !containsString(values, entry) {

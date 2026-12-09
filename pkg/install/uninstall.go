@@ -195,6 +195,11 @@ func (u *Uninstaller) Uninstall(ctx context.Context) (manifest Manifest, err err
 		return manifest, err
 	}
 	u.classes = classes
+	// A controller backend keeps writing until its workload and identity are
+	// revoked: stop it before the control plane goes away (KOSD-C-111).
+	if err := u.revokeControllerBackends(ctx); err != nil {
+		return manifest, err
+	}
 	if err := u.stopControlPlane(ctx); err != nil {
 		return manifest, err
 	}
@@ -843,4 +848,106 @@ func (u *Uninstaller) now() time.Time {
 		return time.Now().UTC()
 	}
 	return u.config.Now().UTC()
+}
+
+// revokeControllerBackends removes every object the installation rendered for a
+// controller backend, so a stopped installation cannot keep writing and no
+// old credential stays usable (KOSD-C-111). Objects are found by the label the
+// installation put on them, never by a name a caller assembled.
+func (u *Uninstaller) revokeControllerBackends(ctx context.Context) error {
+	namespace := u.config.Namespace
+	if namespace == "" {
+		namespace = DefaultNamespace
+	}
+	selector := metav1.ListOptions{LabelSelector: ControllerBackendLabel + "=true"}
+
+	deployments, err := u.config.Kube.AppsV1().Deployments(namespace).List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend deployments: %w", err)
+	}
+	for _, deployment := range deployments.Items {
+		if err := u.config.Kube.AppsV1().Deployments(namespace).Delete(ctx, deployment.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend deployment %s: %w", deployment.Name, err)
+		}
+	}
+	services, err := u.config.Kube.CoreV1().Services(namespace).List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend services: %w", err)
+	}
+	for _, service := range services.Items {
+		if err := u.config.Kube.CoreV1().Services(namespace).Delete(ctx, service.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend service %s: %w", service.Name, err)
+		}
+	}
+	accounts, err := u.config.Kube.CoreV1().ServiceAccounts(namespace).List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend service accounts: %w", err)
+	}
+	for _, account := range accounts.Items {
+		if err := u.config.Kube.CoreV1().ServiceAccounts(namespace).Delete(ctx, account.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend service account %s: %w", account.Name, err)
+		}
+	}
+	secrets, err := u.config.Kube.CoreV1().Secrets(namespace).List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend secrets: %w", err)
+	}
+	for _, secret := range secrets.Items {
+		if err := u.config.Kube.CoreV1().Secrets(namespace).Delete(ctx, secret.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend secret %s: %w", secret.Name, err)
+		}
+	}
+	configMaps, err := u.config.Kube.CoreV1().ConfigMaps(namespace).List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend config maps: %w", err)
+	}
+	for _, configMap := range configMaps.Items {
+		if err := u.config.Kube.CoreV1().ConfigMaps(namespace).Delete(ctx, configMap.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend config map %s: %w", configMap.Name, err)
+		}
+	}
+	// A namespaced class is granted in the installation namespace and in every
+	// application namespace the install approved, so revocation looks across
+	// all of them by label. Leaving an application-namespace Role behind would
+	// keep a stopped backend's account able to write (KOSD-C-111).
+	roles, err := u.config.Kube.RbacV1().Roles(metav1.NamespaceAll).List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend roles: %w", err)
+	}
+	for _, role := range roles.Items {
+		if err := u.config.Kube.RbacV1().Roles(role.Namespace).Delete(ctx, role.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend role %s/%s: %w", role.Namespace, role.Name, err)
+		}
+	}
+	bindings, err := u.config.Kube.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend role bindings: %w", err)
+	}
+	for _, binding := range bindings.Items {
+		if err := u.config.Kube.RbacV1().RoleBindings(binding.Namespace).Delete(ctx, binding.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend role binding %s/%s: %w", binding.Namespace, binding.Name, err)
+		}
+	}
+	// A cluster-scoped class is granted by a ClusterRole and binding, so
+	// revocation has to remove those too; a stopped installation must not keep
+	// a cluster-wide grant for a workload that no longer runs (KOSD-C-111).
+	clusterRoles, err := u.config.Kube.RbacV1().ClusterRoles().List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend cluster roles: %w", err)
+	}
+	for _, role := range clusterRoles.Items {
+		if err := u.config.Kube.RbacV1().ClusterRoles().Delete(ctx, role.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend cluster role %s: %w", role.Name, err)
+		}
+	}
+	clusterBindings, err := u.config.Kube.RbacV1().ClusterRoleBindings().List(ctx, selector)
+	if err != nil {
+		return fmt.Errorf("list controller backend cluster role bindings: %w", err)
+	}
+	for _, binding := range clusterBindings.Items {
+		if err := u.config.Kube.RbacV1().ClusterRoleBindings().Delete(ctx, binding.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete controller backend cluster role binding %s: %w", binding.Name, err)
+		}
+	}
+	return nil
 }

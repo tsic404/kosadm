@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
 )
@@ -75,6 +76,18 @@ func Render(plan Plan) ([]Document, error) {
 	// the agent runs where the nodes are, which is the managed cluster even
 	// when the control plane runs elsewhere (C-54).
 	documents = append(documents, nodeAgentDocuments(plan, labels)...)
+	// The private entry is rendered wherever the control plane runs it: the
+	// external form keeps its control plane in another cluster and reports
+	// every declared controller unsupported (ADR-049, KOSD-C-106). The entry
+	// material exists before any backend does, because the control plane
+	// mounts it before the first late backend appears (KOSD-C-116).
+	if plan.Mode != ModeExternal {
+		entryDocuments, err := controllerEntryDocuments(plan)
+		if err != nil {
+			return nil, err
+		}
+		documents = append(documents, entryDocuments...)
+	}
 	// The external form keeps the control plane in a separate cluster; the
 	// installation identity has no client to the managed cluster's role, so
 	// the read-grant controller is rendered only in the single-cluster forms
@@ -179,10 +192,22 @@ func readGrantControllerDocuments(plan Plan, labels map[string]any) []Document {
 					// binding. Neither rule gives the installation the
 					// extension write itself, and the control plane identity
 					// gains no such rule.
-					rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles", "clusterrolebindings"},
+					// bind and escalate are judged on the role a binding
+					// references, never on the binding itself (ADR-051,
+					// KOSD-C-115), so the two binding rules carry neither.
+					rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles"},
 						[]string{"get", "list", "watch", "create", "update", "patch", "delete", "bind", "escalate"}),
-					rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"},
+					rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterrolebindings"},
+						[]string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+					rule([]string{"rbac.authorization.k8s.io"}, []string{"roles"},
 						[]string{"get", "list", "watch", "create", "update", "patch", "delete", "bind", "escalate"}),
+					rule([]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"},
+						[]string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+					// The installation checks a backend account's effective
+					// permissions before it registers the backend, and the kernel
+					// reports the controller ready only when they cover the
+					// declaration (KOSD-C-107, KOSD-C-110).
+					rule([]string{"authorization.k8s.io"}, []string{"subjectaccessreviews"}, []string{"create"}),
 				},
 			}),
 		},
@@ -206,7 +231,23 @@ func readGrantControllerDocuments(plan Plan, labels map[string]any) []Document {
 			GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"},
 			Object: object("rbac.authorization.k8s.io/v1", "Role", InstallerServiceAccount, plan.Namespace, map[string]any{
 				"metadata": map[string]any{"labels": labels},
-				"rules":    []any{rule([]string{""}, []string{"configmaps"}, []string{"get", "list", "watch"})},
+				// The installation identity applies the controller backends it
+				// renders into its own namespace (ADR-051, KOSD-C-115). The
+				// namespace scopes every rule below; namespaced classes get
+				// their Role in the approved namespaces from the cluster-scoped
+				// rule above.
+				"rules": []any{
+					// Three documents, read and written by name. The handoff the
+					// read-grant controller reads is one of them, so no rule
+					// grants list or watch over the namespace's ConfigMaps.
+					namedRule([]string{""}, []string{"configmaps"}, []string{"get", "update", "patch"},
+						[]string{ControllerRuntimeConfigMap, CredentialBindingConfigMap, extension.ReadGroupsConfigMap}),
+					rule([]string{""}, []string{"services", "serviceaccounts"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+					// No list or watch on Secrets: the installation reads and
+					// deletes the certificates it issued by name (ADR-051).
+					rule([]string{""}, []string{"secrets"}, []string{"get", "create", "update", "patch", "delete"}),
+					rule([]string{"apps"}, []string{"deployments"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+				},
 			}),
 		},
 		{
@@ -431,6 +472,14 @@ func rule(groups, resources, verbs []string) map[string]any {
 	return map[string]any{"apiGroups": anySlice(groups), "resources": anySlice(resources), "verbs": anySlice(verbs)}
 }
 
+// namedRule is rule restricted to the given object names. An API server cannot
+// authorize a named request by label, so the names are the boundary.
+func namedRule(groups, resources, verbs, names []string) map[string]any {
+	built := rule(groups, resources, verbs)
+	built["resourceNames"] = anySlice(names)
+	return built
+}
+
 // anySlice converts a string slice to the []any an unstructured object holds.
 func anySlice(values []string) []any {
 	converted := make([]any, 0, len(values))
@@ -539,6 +588,52 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		args = append(args, "-backup-image", plan.BackupImage)
 	}
 	args = append(args, "-backup-root", plan.BackupRoot)
+	if plan.Mode != ModeExternal {
+		// The private single-use credential entry serves in every single-cluster
+		// form: it is the only way a late controller backend reaches the control
+		// plane, and the install command pre-creates the material before any
+		// backend exists (KOSD-C-112 to KOSD-C-116). The external form runs no
+		// backend, so it carries neither the entry nor its material.
+		args = append(args,
+			"-credential-address", ":"+strconv.Itoa(CredentialPort),
+			"-credential-cert-file", "/var/run/kos/credential/tls.crt",
+			"-credential-key-file", "/var/run/kos/credential/tls.key",
+			"-credential-client-ca-file", "/var/run/kos/credential-ca/ca.crt",
+		)
+		mounts = append(mounts,
+			map[string]any{
+				"name":      "credential-server",
+				"mountPath": "/var/run/kos/credential",
+				"readOnly":  true,
+			},
+			map[string]any{
+				"name":      "credential-client-ca",
+				"mountPath": "/var/run/kos/credential-ca",
+				"readOnly":  true,
+			},
+		)
+		volumes = append(volumes,
+			map[string]any{
+				"name": "credential-server",
+				"secret": map[string]any{
+					"secretName": CredentialServerSecret,
+					"items": []any{
+						map[string]any{"key": CredentialClientCertKey, "path": "tls.crt"},
+						map[string]any{"key": CredentialClientKeyKey, "path": "tls.key"},
+					},
+				},
+			},
+			map[string]any{
+				"name": "credential-client-ca",
+				"secret": map[string]any{
+					"secretName": CredentialClientCASecret,
+					"items": []any{
+						map[string]any{"key": CredentialClientCAKey, "path": "ca.crt"},
+					},
+				},
+			},
+		)
+	}
 	mounts = append(mounts,
 		map[string]any{
 			"name":      PackageVolume,
@@ -683,22 +778,34 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 // controlPlaneService exposes the control-plane API and its reference admission
 // webhook inside the cluster.
 func controlPlaneService(plan Plan, labels map[string]any) *unstructured.Unstructured {
+	ports := []any{
+		map[string]any{
+			"name":       "http",
+			"port":       int64(8080),
+			"targetPort": int64(8080),
+		},
+		map[string]any{
+			"name":       "reference-admission",
+			"port":       int64(ReferenceAdmissionPort),
+			"targetPort": int64(ReferenceAdmissionPort),
+		},
+	}
+	if plan.Mode != ModeExternal {
+		// The private single-use credential entry is reachable in every
+		// single-cluster form, because a backend may appear after the install
+		// rendered it (KOSD-C-112 to KOSD-C-116). The external form runs no
+		// backend and exposes no entry.
+		ports = append(ports, map[string]any{
+			"name":       "channel-credential",
+			"port":       int64(CredentialPort),
+			"targetPort": int64(CredentialPort),
+		})
+	}
 	return object("v1", "Service", ControlPlaneName, plan.Namespace, map[string]any{
 		"metadata": map[string]any{"labels": labels},
 		"spec": map[string]any{
 			"selector": map[string]any{"app": ControlPlaneName},
-			"ports": []any{
-				map[string]any{
-					"name":       "http",
-					"port":       int64(8080),
-					"targetPort": int64(8080),
-				},
-				map[string]any{
-					"name":       "reference-admission",
-					"port":       int64(ReferenceAdmissionPort),
-					"targetPort": int64(ReferenceAdmissionPort),
-				},
-			},
+			"ports":    ports,
 		},
 	})
 }

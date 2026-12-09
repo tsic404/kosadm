@@ -3,8 +3,8 @@ module github.com/tsic404/kosadm
 go 1.27.3
 
 require (
-	github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55
-	github.com/tsic404/kosd v0.0.0-20261206121152-007fc8577549
+	github.com/tsic404/kos-settings v0.0.0-20261204073208-675753f7f3f8
+	github.com/tsic404/kosd v0.0.0-20261208155745-9c8315dba2a2
 	k8s.io/api v0.37.2
 	k8s.io/apiextensions-apiserver v0.37.1
 	k8s.io/apimachinery v0.37.2
@@ -50,7 +50,7 @@ require (
 	github.com/prometheus/procfs v0.21.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
-	github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97 // indirect
+	github.com/tsic404/kos-sdk v0.0.0-20261207055547-edae5bf0ea34 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
 	go.yaml.in/yaml/v3 v3.0.4 // indirect
