@@ -192,3 +192,73 @@ func TestPublishedExtensionGroupsFiltersHandoffByServedDefinition(t *testing.T) 
 		t.Fatalf("groups = %v, want only the served and established definition", groups)
 	}
 }
+
+// extensionRuleGroups reads the groups of the extension rule of one role.
+func extensionRuleGroups(t *testing.T, client *fake.FakeDynamicClient) []string {
+	t.Helper()
+	role, err := client.Resource(schema.GroupVersionResource{
+		Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles",
+	}).Get(context.Background(), ControlPlaneName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the control-plane role: %v", err)
+	}
+	rules, _, err := unstructured.NestedSlice(role.Object, "rules")
+	if err != nil {
+		t.Fatalf("read the rules: %v", err)
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	last, _ := rules[len(rules)-1].(map[string]any)
+	raw, _ := last["apiGroups"].([]any)
+	groups := make([]string, 0, len(raw))
+	for _, value := range raw {
+		if group, ok := value.(string); ok {
+			groups = append(groups, group)
+		}
+	}
+	return groups
+}
+
+// TestSetExtensionReadGroups__replacesTheInstallationGrant pins KOSD-C-04: the
+// installation is the only writer of the cluster-scoped read grant, and an
+// empty class list removes the extension rule while the static rules stay.
+func TestSetExtensionReadGroups__replacesTheInstallationGrant(t *testing.T) {
+	client := fake.NewSimpleDynamicClient(runtime.NewScheme(), clusterRoleObject("old.example.test", true))
+	if err := SetExtensionReadGroups(context.Background(), client, "kos-system", []string{"new.example.test"}); err != nil {
+		t.Fatalf("write the read grant: %v", err)
+	}
+	if groups := extensionRuleGroups(t, client); len(groups) != 1 || groups[0] != "new.example.test" {
+		t.Fatalf("extension rule = %v, want the new group only", groups)
+	}
+
+	if err := SetExtensionReadGroups(context.Background(), client, "kos-system", nil); err != nil {
+		t.Fatalf("remove the read grant: %v", err)
+	}
+	if groups := extensionRuleGroups(t, client); containsString(groups, "new.example.test") || containsString(groups, "old.example.test") {
+		t.Fatalf("extension rule = %v, want every extension group gone", groups)
+	}
+
+	// A role the installation does not own is left alone.
+	unowned := fake.NewSimpleDynamicClient(runtime.NewScheme(), clusterRoleObject("old.example.test", false))
+	if err := SetExtensionReadGroups(context.Background(), unowned, "kos-system", []string{"new.example.test"}); err != nil {
+		t.Fatalf("write over an unowned role: %v", err)
+	}
+	if groups := extensionRuleGroups(t, unowned); len(groups) != 1 || groups[0] != "old.example.test" {
+		t.Fatalf("unowned role = %v, want it untouched", groups)
+	}
+}
+
+// TestRefreshExtensionReads__keepsExistingGroupsAndAddsTheDeclaredOnes pins the
+// runtime refresh: installing one extension adds its group without dropping the
+// groups the role already granted.
+func TestRefreshExtensionReads__keepsExistingGroupsAndAddsTheDeclaredOnes(t *testing.T) {
+	client := fake.NewSimpleDynamicClient(runtime.NewScheme(), clusterRoleObject("old.example.test", true))
+	if err := RefreshExtensionReads(context.Background(), client, []schema.GroupKind{{Group: "new.example.test", Kind: "Widget"}}); err != nil {
+		t.Fatalf("refresh the read grant: %v", err)
+	}
+	groups := extensionRuleGroups(t, client)
+	if len(groups) != 2 || !containsString(groups, "old.example.test") || !containsString(groups, "new.example.test") {
+		t.Fatalf("extension rule = %v, want both the old and the new group", groups)
+	}
+}
