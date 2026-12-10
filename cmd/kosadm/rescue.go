@@ -15,7 +15,7 @@ import (
 // runRescue reads native resources without writing them (C-54). Without a
 // resource the command counts what every listable resource holds; with one it
 // prints that resource's objects.
-func runRescue(args []string, out io.Writer) error {
+func (c *cli) runRescue(args []string, out io.Writer) error {
 	set := flag.NewFlagSet("rescue", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
 	kubeconfig := set.String("kubeconfig", "",
@@ -29,11 +29,11 @@ func runRescue(args []string, out io.Writer) error {
 		return exitError{message: err.Error(), code: 2}
 	}
 
-	config, err := loadConfig(*kubeconfig)
+	config, err := c.loadConfig(*kubeconfig)
 	if err != nil {
 		return err
 	}
-	clusterClients, err := newClients(config)
+	clusterClients, err := c.newClients(config)
 	if err != nil {
 		return err
 	}

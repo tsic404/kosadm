@@ -73,16 +73,16 @@ the replacement.
 }
 
 // runUpgrade dispatches the upgrade forms.
-func runUpgrade(args []string, out io.Writer) error {
+func (c *cli) runUpgrade(args []string, out io.Writer) error {
 	if len(args) == 0 {
 		upgradeUsage(os.Stderr)
 		return exitError{message: "upgrade names no form: platform or extension", code: 2}
 	}
 	switch args[0] {
 	case "platform":
-		return runUpgradePlatform(args[1:], out)
+		return c.runUpgradePlatform(args[1:], out)
 	case "extension":
-		return runUpgradeExtension(args[1:], out)
+		return c.runUpgradeExtension(args[1:], out)
 	case "help", "-h", "--help":
 		upgradeUsage(out)
 		return nil
@@ -228,7 +228,7 @@ func (f *platformFlags) plan(endpoint func() (install.ManagedEndpoint, error)) (
 
 // runUpgradePlatform moves KOS to this release and rolls the declared nodes
 // through the node maintenance flow (C-55).
-func runUpgradePlatform(args []string, out io.Writer) error {
+func (c *cli) runUpgradePlatform(args []string, out io.Writer) error {
 	set := flag.NewFlagSet("upgrade platform", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
 	var flags platformFlags
@@ -243,15 +243,15 @@ func runUpgradePlatform(args []string, out io.Writer) error {
 	ctx, stop := signalContext()
 	defer stop()
 
-	managedConfig, err := loadConfig(flags.kubeconfig)
+	managedConfig, err := c.loadConfig(flags.kubeconfig)
 	if err != nil {
 		return err
 	}
-	managedClients, err := newClients(managedConfig)
+	managedClients, err := c.newClients(managedConfig)
 	if err != nil {
 		return err
 	}
-	source, err := definitions(flags.definitions)
+	source, err := c.definitions(flags.definitions)
 	if err != nil {
 		return err
 	}
@@ -267,7 +267,7 @@ func runUpgradePlatform(args []string, out io.Writer) error {
 	workloadKube := managedClients.kube
 	var controlPlane *install.Cluster
 	if flags.external {
-		controlConfig, err := loadConfig(flags.controlPlaneKubeconfig)
+		controlConfig, err := c.loadConfig(flags.controlPlaneKubeconfig)
 		if err != nil {
 			return err
 		}
@@ -684,7 +684,7 @@ func printNodeResults(out io.Writer, result upgrade.Result) {
 
 // runUpgradeExtension judges a replacement extension package and applies it
 // only when the checks pass (C-55).
-func runUpgradeExtension(args []string, out io.Writer) error {
+func (c *cli) runUpgradeExtension(args []string, out io.Writer) error {
 	set := flag.NewFlagSet("upgrade extension", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
 	var flags extensionFlags
@@ -699,11 +699,11 @@ func runUpgradeExtension(args []string, out io.Writer) error {
 	ctx, stop := signalContext()
 	defer stop()
 
-	config, err := loadConfig(flags.kubeconfig)
+	config, err := c.loadConfig(flags.kubeconfig)
 	if err != nil {
 		return err
 	}
-	clients, err := newClients(config)
+	clients, err := c.newClients(config)
 	if err != nil {
 		return err
 	}

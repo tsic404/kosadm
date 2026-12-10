@@ -2,7 +2,8 @@ name: CI
 
 # The check a pull request can show before it is merged. The steps mirror the
 # Makefile entry points one to one: build, formatting and vet run on their own,
-# then the unit and acceptance suites run against a real API server. The pinned
+# then the unit suites gate the coverage ratio and the integration suite runs
+# against a real API server. The pinned
 # control-plane version is read from the Makefile, which is its only
 # declaration.
 
@@ -38,6 +39,9 @@ jobs:
       - name: Format and vet
         run: make lint
 
+      - name: Coverage gate
+        run: make coverage
+
       - name: Read the pinned envtest version
         id: envtest
         run: echo "version=$(make -s envtest-version)" >> "$GITHUB_OUTPUT"
@@ -48,8 +52,5 @@ jobs:
           path: bin/envtest
           key: envtest-${{ runner.os }}-${{ runner.arch }}-v${{ steps.envtest.outputs.version }}
 
-      - name: Unit and acceptance tests
-        run: make test
-
-      - name: Acceptance suite
-        run: make acceptance
+      - name: Integration suite
+        run: make integration
