@@ -1,0 +1,251 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	authv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	kubernetesfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	clienttesting "k8s.io/client-go/testing"
+
+	"github.com/tsic404/kosadm/pkg/install"
+	"github.com/tsic404/kosd/api"
+)
+
+// renderedListKinds are the classes the renderer writes, with the list kind the
+// fake dynamic client needs to read them.
+var renderedListKinds = map[schema.GroupVersionResource]string{
+	{Version: "v1", Resource: "namespaces"}:                                              "NamespaceList",
+	{Version: "v1", Resource: "serviceaccounts"}:                                         "ServiceAccountList",
+	{Version: "v1", Resource: "services"}:                                                "ServiceList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}:        "ClusterRoleList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}: "ClusterRoleBindingList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}:               "RoleList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}:        "RoleBindingList",
+	{Group: "apps", Version: "v1", Resource: "deployments"}:                              "DeploymentList",
+	{Group: "apps", Version: "v1", Resource: "daemonsets"}:                               "DaemonSetList",
+	{Group: api.Group, Version: "v1beta1", Resource: "systemcomponents"}:                 "SystemComponentList",
+}
+
+// runDefinitions serves one release definition.
+type runDefinitions struct{ items []*unstructured.Unstructured }
+
+// Definitions implements install.DefinitionSource.
+func (d runDefinitions) Definitions(context.Context) ([]*unstructured.Unstructured, error) {
+	return d.items, nil
+}
+
+// releaseDefinition is the object definition the fixture release ships.
+func releaseDefinition() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]any{"name": "applications." + api.Group},
+		"spec": map[string]any{
+			"group": api.Group,
+			"names": map[string]any{"kind": "Application", "plural": "applications", "singular": "application"},
+			"scope": "Namespaced",
+			"versions": []any{map[string]any{
+				"name": "v1beta1", "served": true, "storage": true,
+				"schema": map[string]any{"openAPIV3Schema": map[string]any{"type": "object"}},
+			}},
+		},
+	}}
+}
+
+// newRunCommand wires the installation command over fake clusters and a real
+// account database in a temporary file.
+func newRunCommand(t *testing.T) *commandFakes {
+	t.Helper()
+	fakes := newCommandFakes(t, nil, renderedListKinds)
+	fakes.command.loadConfig = func(string) (*rest.Config, error) {
+		return &rest.Config{Host: "https://kube.example.test:6443", CAData: []byte("authority")}, nil
+	}
+	fakes.command.awaitCluster = func(context.Context, string, time.Duration) (*rest.Config, error) {
+		return &rest.Config{Host: "https://kube.example.test:6443"}, nil
+	}
+	fakes.command.definitions = func(string) (install.DefinitionSource, error) {
+		return runDefinitions{items: []*unstructured.Unstructured{releaseDefinition()}}, nil
+	}
+	fakes.command.openAccounts = openAccounts
+
+	fakes.kube.Clientset = nil
+	fakes.kube.Clientset = kubernetesClients(fakes)
+	fakes.extensions = apiextensionsClients(fakes)
+
+	// The API server reports who this installation writes as (C-15).
+	fakes.kube.Clientset.PrependReactor("create", "selfsubjectreviews", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, &authv1.SelfSubjectReview{Status: authv1.SelfSubjectReviewStatus{
+			UserInfo: authv1.UserInfo{Username: "system:serviceaccount:kos-system:kos-installer"},
+		}}, nil
+	})
+	// The node-agent controller observes the rollout the installation asks for.
+	fakes.kube.Clientset.PrependReactor("get", "daemonsets", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Name: install.NodeAgentName, Namespace: "kos-system", Generation: 1},
+			Status: appsv1.DaemonSetStatus{
+				ObservedGeneration:     1,
+				DesiredNumberScheduled: 1,
+				NumberReady:            1,
+			},
+		}, nil
+	})
+	// The API server reports a definition as Established once it serves it.
+	fakes.extensions.PrependReactor("create", "customresourcedefinitions", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		created := action.(clienttesting.CreateAction).GetObject().(*apiextensionsv1.CustomResourceDefinition)
+		created.Status.Conditions = []apiextensionsv1.CustomResourceDefinitionCondition{{
+			Type:   apiextensionsv1.Established,
+			Status: apiextensionsv1.ConditionTrue,
+		}}
+		return false, nil, nil
+	})
+	return fakes
+}
+
+// kubernetesClients seeds the node this host is and the namespace the fixture
+// application lives in.
+func kubernetesClients(fakes *commandFakes) *kubernetesfake.Clientset {
+	hostName = func() (string, error) { return "kos-a", nil }
+	return kubernetesfake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "kos-a",
+				Labels: map[string]string{corev1.LabelHostname: "kos-a"},
+			},
+		},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop"}},
+	)
+}
+
+// apiextensionsClients seeds an empty definition store.
+func apiextensionsClients(fakes *commandFakes) *apiextensionsfake.Clientset {
+	return apiextensionsfake.NewSimpleClientset()
+}
+
+// TestRunInstall__deliversTheInstallationAndPrintsWhatItLeft pins the command
+// entry over fake clusters: the existing-cluster form reaches every step, the
+// one-time credential is printed, and the window is reported unmeasured without
+// an audit source.
+func TestRunInstall__deliversTheInstallationAndPrintsWhatItLeft(t *testing.T) {
+	original := hostName
+	t.Cleanup(func() { hostName = original })
+	fakes := newRunCommand(t)
+	database := filepath.Join(t.TempDir(), "kos.db")
+	args := []string{
+		"--definitions", t.TempDir(),
+		"--identity-database", database,
+		"--application", "shop",
+	}
+	code, stdout, stderr := runCommand(t, fakes.command, append([]string{"install"}, args...)...)
+	if code != 0 {
+		t.Fatalf("install = %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "Mode: existing-cluster") || !strings.Contains(stdout, "Install window: unmeasured") {
+		t.Fatalf("stdout = %q, want the mode and an unmeasured window", stdout)
+	}
+	if !strings.Contains(stdout, "First Owner: owner") || !strings.Contains(stdout, "One-time") || !strings.Contains(stdout, "The first sign-in must replace it.") {
+		t.Fatalf("stdout = %q, want the first Owner and its one-time credential", stdout)
+	}
+	if _, err := os.Stat(database); err != nil {
+		t.Fatalf("the account database was not created: %v", err)
+	}
+}
+
+// TestRunInstall__reportsTheWindowItMeasured pins the audit wiring: a command
+// pointed at an audit log measures the window and prints the judgment.
+func TestRunInstall__reportsTheWindowItMeasured(t *testing.T) {
+	original := hostName
+	t.Cleanup(func() { hostName = original })
+	fakes := newRunCommand(t)
+	audit := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(audit, nil, 0o600); err != nil {
+		t.Fatalf("write the audit log: %v", err)
+	}
+	code, stdout, stderr := runCommand(t, fakes.command,
+		"install",
+		"--definitions", t.TempDir(),
+		"--identity-database", filepath.Join(t.TempDir(), "kos.db"),
+		"--audit-log", audit,
+		"--quiet-window", "1ms")
+	if code != 0 {
+		t.Fatalf("install = %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "Install window: passed") {
+		t.Fatalf("stdout = %q, want the measured window", stdout)
+	}
+}
+
+// TestRunInstall__printsAFailedRunWithoutACredential pins the failure output:
+// an injected failure stops at the same step, rolls back, and prints no
+// credential; the command exits non-zero.
+func TestRunInstall__printsAFailedRunWithoutACredential(t *testing.T) {
+	original := hostName
+	t.Cleanup(func() { hostName = original })
+	fakes := newRunCommand(t)
+	code, stdout, stderr := runCommand(t, fakes.command,
+		"install",
+		"--definitions", t.TempDir(),
+		"--identity-database", filepath.Join(t.TempDir(), "kos.db"),
+		"--inject", "control-plane=1")
+	if code != 1 {
+		t.Fatalf("install = %d, stderr %q; want the failure code", code, stderr)
+	}
+	if !strings.Contains(stdout, "Stopped at: control-plane (rolled back: true)") {
+		t.Fatalf("stdout = %q, want the stopped step and the rollback", stdout)
+	}
+	if strings.Contains(stdout, "One-time") {
+		t.Fatalf("stdout = %q, want no credential from a failed run", stdout)
+	}
+}
+
+// TestRunBootstrap__provisionsThenInstallsTheDeclaredNodes pins the bootstrap
+// entry: the provisioning command runs, the joined node count is reported, and
+// the installation completes.
+func TestRunBootstrap__provisionsThenInstallsTheDeclaredNodes(t *testing.T) {
+	original := hostName
+	t.Cleanup(func() { hostName = original })
+	fakes := newRunCommand(t)
+	code, stdout, stderr := runCommand(t, fakes.command,
+		"bootstrap",
+		"--definitions", t.TempDir(),
+		"--identity-database", filepath.Join(t.TempDir(), "kos.db"),
+		"--provision-command", "true",
+		"--nodes", "1")
+	if code != 0 {
+		t.Fatalf("bootstrap = %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "Mode: bootstrap") || !strings.Contains(stdout, "Nodes: 1") {
+		t.Fatalf("stdout = %q, want the bootstrap form and the node count", stdout)
+	}
+	if !strings.Contains(stdout, "Steps: provision, nodes, preflight") {
+		t.Fatalf("stdout = %q, want the provision and node steps first", stdout)
+	}
+}
+
+// TestRunBootstrap__refusesAProvisioningFailure pins the first bootstrap step:
+// a command that cannot bring the run kernel up stops before any cluster call.
+func TestRunBootstrap__refusesAProvisioningFailure(t *testing.T) {
+	fakes := newRunCommand(t)
+	code, _, stderr := runCommand(t, fakes.command,
+		"bootstrap",
+		"--definitions", t.TempDir(),
+		"--identity-database", filepath.Join(t.TempDir(), "kos.db"),
+		"--provision-command", "exit 3",
+		"--nodes", "1")
+	if code != 1 || !strings.Contains(stderr, "provision the run kernel") {
+		t.Fatalf("bootstrap = %d, %q; want the provisioning failure", code, stderr)
+	}
+}
