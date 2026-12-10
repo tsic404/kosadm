@@ -1,4 +1,4 @@
-# Local entry points for kosadm. CI runs `lint`, `coverage` and `acceptance`,
+# Local entry points for kosadm. CI runs `lint`, `coverage` and `integration`,
 # one step per target; `build` and `vet` are the pieces a pull request can run
 # without the envtest control plane.
 #
@@ -19,7 +19,7 @@ ENVTEST_STAMP := $(ENVTEST_ASSETS)/.version
 # the post-unpack check read this same list, so a partial unpack stays unusable.
 ENVTEST_BINARIES := kube-apiserver etcd
 
-.PHONY: all build fmt-check vet lint test coverage acceptance envtest-version envtest-assets clean
+.PHONY: all build fmt-check vet lint test coverage integration envtest-version envtest-assets clean
 
 all: build lint test
 
@@ -37,8 +37,8 @@ vet:
 
 lint: fmt-check vet
 
-# test covers the packages that need no control plane; the acceptance cases run
-# only under `acceptance`, so a CI run does not execute them twice.
+# test covers the packages that need no control plane; the integration cases run
+# only under `integration`, so a CI run does not execute them twice.
 test:
 	$(GO) test -p 1 ./pkg/... ./cmd/...
 
@@ -47,12 +47,13 @@ test:
 coverage:
 	./hack/coverage.sh
 
-# acceptance needs a kube-apiserver and etcd; the assets are the pinned envtest
+# integration needs a kube-apiserver and etcd; the assets are the pinned envtest
 # release. Packages run one at a time: each case boots its own API server, and a
 # parallel run piles up control planes until the host refuses to start another
-# etcd.
-acceptance: envtest-assets
-	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test -p 1 ./tests/... -count=1 -v
+# etcd. These cases exercise real API-server behaviour and are not part of the
+# coverage denominator.
+integration: envtest-assets
+	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test -p 1 ./tests/integration/... -count=1 -v
 
 # envtest-version is the only place the pinned control-plane version is written
 # down: CI reads it for the cache key, so the two cannot drift apart.

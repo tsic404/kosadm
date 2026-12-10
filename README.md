@@ -9,11 +9,12 @@ KOS 平台项目：管理 CLI — 安装、引导、升级、卸载、救援、�
 ```bash
 make build        # go build ./...
 make lint         # gofmt 检查 + go vet
-make test         # 单元测试与验收用例（自带 envtest 控制平面）
-make acceptance   # 只跑 tests/acceptance/ 下的验收用例
+make test         # 不需要控制平面的单元测试
+make coverage     # 同一批单元测试 + 行覆盖率门禁（≥80%）
+make integration  # 需要真实 API server 的用例（tests/integration/，不计入覆盖率）
 ```
 
-`test` 与 `acceptance` 会按 `Makefile` 里固定的 envtest 版本下载 kube-apiserver 与 etcd；
+`integration` 会按 `Makefile` 里固定的 envtest 版本下载 kube-apiserver 与 etcd；
 对象定义由 kosd 模块提供，kosadm 不保留第二份副本。
 
 ## 命令
