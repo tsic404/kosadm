@@ -38,6 +38,10 @@ var renderedListKinds = map[schema.GroupVersionResource]string{
 	{Group: "apps", Version: "v1", Resource: "deployments"}:                              "DeploymentList",
 	{Group: "apps", Version: "v1", Resource: "daemonsets"}:                               "DaemonSetList",
 	{Group: api.Group, Version: "v1beta1", Resource: "systemcomponents"}:                 "SystemComponentList",
+	{Group: api.Group, Version: "v1beta1", Resource: "applications"}:                     "ApplicationList",
+	{Group: api.Group, Version: "v1beta1", Resource: "volumes"}:                          "VolumeList",
+	{Version: "v1", Resource: "persistentvolumeclaims"}:                                  "PersistentVolumeClaimList",
+	{Version: "v1", Resource: "persistentvolumes"}:                                       "PersistentVolumeList",
 }
 
 // runDiscoveryResources names the classes the commands resolve kinds from.
@@ -48,6 +52,7 @@ func runDiscoveryResources() []*metav1.APIResourceList {
 			APIResources: []metav1.APIResource{
 				{Name: "applications", Kind: "Application", Namespaced: true},
 				{Name: "systemcomponents", Kind: "SystemComponent", Namespaced: false},
+				{Name: "volumes", Kind: "Volume", Namespaced: true},
 			},
 		},
 		{
@@ -57,6 +62,7 @@ func runDiscoveryResources() []*metav1.APIResourceList {
 				{Name: "serviceaccounts", Kind: "ServiceAccount", Namespaced: true},
 				{Name: "services", Kind: "Service", Namespaced: true},
 				{Name: "persistentvolumeclaims", Kind: "PersistentVolumeClaim", Namespaced: true},
+				{Name: "nodes", Kind: "Node"},
 			},
 		},
 		{
@@ -276,5 +282,21 @@ func TestRunBootstrap__refusesAProvisioningFailure(t *testing.T) {
 		"--nodes", "1")
 	if code != 1 || !strings.Contains(stderr, "provision the run kernel") {
 		t.Fatalf("bootstrap = %d, %q; want the provisioning failure", code, stderr)
+	}
+}
+
+// TestRunInstall__refusesAnInjectionListItCannotParse pins the last setup check
+// before a run: a malformed injection list is a usage error.
+func TestRunInstall__refusesAnInjectionListItCannotParse(t *testing.T) {
+	original := hostName
+	t.Cleanup(func() { hostName = original })
+	fakes := newRunCommand(t)
+	code, _, stderr := runCommand(t, fakes.command,
+		"install",
+		"--definitions", t.TempDir(),
+		"--identity-database", filepath.Join(t.TempDir(), "kos.db"),
+		"--inject", "control-plane")
+	if code != 2 || !strings.Contains(stderr, "injection") {
+		t.Fatalf("install = %d, %q; want the injection usage error", code, stderr)
 	}
 }

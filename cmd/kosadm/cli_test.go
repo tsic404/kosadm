@@ -305,3 +305,26 @@ func TestRunStatus__reportsAnAbsentAndAnInstalledControlPlane(t *testing.T) {
 		t.Fatalf("stdout = %q, want the component ready", stdout)
 	}
 }
+
+// TestRunRescue__reportsTheResourcesItCouldNotRead pins the partial view: a
+// resource the server refuses is printed with its reason and the command exits
+// non-zero instead of passing as a clean count.
+func TestRunRescue__reportsTheResourcesItCouldNotRead(t *testing.T) {
+	resources := []*metav1.APIResourceList{{
+		GroupVersion: "v1",
+		APIResources: []metav1.APIResource{{Name: "configmaps", Kind: "ConfigMap", Namespaced: true, Verbs: []string{"list"}}},
+	}}
+	fakes := newCommandFakes(t, resources, map[schema.GroupVersionResource]string{
+		{Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+	})
+	fakes.dynamic.PrependReactor("list", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("store unavailable")
+	})
+	code, stdout, _ := runCommand(t, fakes.command, "rescue")
+	if code != 1 {
+		t.Fatalf("rescue = %d, want the unreadable-resource failure", code)
+	}
+	if !strings.Contains(stdout, "Unreadable: 1 resource(s)") || !strings.Contains(stdout, "v1/configmaps") {
+		t.Fatalf("stdout = %q, want the unreadable resource and its reason", stdout)
+	}
+}

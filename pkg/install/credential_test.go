@@ -273,3 +273,63 @@ func TestManagedClients__refusesACredentialItCannotDecode(t *testing.T) {
 		})
 	}
 }
+
+// TestManagedCredential__reportsEachFailureItCannotComplete pins the write and
+// renewal errors: each one reports why, and a renewal that cannot mint or store
+// the token leaves the stored credential alone.
+func TestManagedCredential__reportsEachFailureItCannotComplete(t *testing.T) {
+	ctx := context.Background()
+	failingStore := fake.NewSimpleClientset()
+	failingStore.PrependReactor("create", "secrets", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("secret store unavailable")
+	})
+	if _, err := storeCredential(ctx, failingStore, "kos-system", testKubeconfig(t, "https://managed.test:6443"), time.Time{}); err == nil {
+		t.Fatal("a refused Secret write was accepted")
+	}
+
+	if _, err := RenewManagedCredential(ctx, nil, nil, "kos-system"); err == nil {
+		t.Fatal("a renewal without clusters was accepted")
+	}
+	managed := &Cluster{Kube: fake.NewSimpleClientset(), Config: &rest.Config{Host: "https://managed.test:6443"}}
+	if _, err := RenewManagedCredential(ctx, fake.NewSimpleClientset(), managed, "kos-system"); err == nil {
+		t.Fatal("a renewal without a stored credential was accepted")
+	}
+	for name, data := range map[string]map[string][]byte{
+		"missing key": nil,
+		"undecodable": {ManagedCredentialKey: []byte("not a kubeconfig")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: ManagedCredentialSecret, Namespace: "kos-system"},
+				Data:       data,
+			})
+			if _, err := RenewManagedCredential(ctx, kube, managed, "kos-system"); err == nil {
+				t.Fatal("a credential the renewal cannot use was accepted")
+			}
+		})
+	}
+
+	// A cluster that does not mint a token fails the renewal before the stored
+	// credential is replaced.
+	stored := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: ManagedCredentialSecret, Namespace: "kos-system"},
+		Data:       map[string][]byte{ManagedCredentialKey: testKubeconfig(t, "https://managed.test:6443")},
+	})
+	if _, err := RenewManagedCredential(ctx, stored, managed, "kos-system"); err == nil {
+		t.Fatal("a renewal without a minted token was accepted")
+	}
+}
+
+// TestStoreCredential__reportsAReplacementItCannotWrite pins the update half:
+// an existing credential whose replacement fails is reported.
+func TestStoreCredential__reportsAReplacementItCannotWrite(t *testing.T) {
+	kube := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: ManagedCredentialSecret, Namespace: "kos-system"},
+	})
+	kube.PrependReactor("update", "secrets", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("secret store unavailable")
+	})
+	if _, err := storeCredential(context.Background(), kube, "kos-system", testKubeconfig(t, "https://managed.test:6443"), time.Time{}); err == nil {
+		t.Fatal("a refused replacement was accepted")
+	}
+}

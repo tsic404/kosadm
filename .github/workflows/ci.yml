@@ -38,6 +38,9 @@ jobs:
       - name: Format and vet
         run: make lint
 
+      - name: Coverage gate
+        run: make coverage
+
       - name: Read the pinned envtest version
         id: envtest
         run: echo "version=$(make -s envtest-version)" >> "$GITHUB_OUTPUT"

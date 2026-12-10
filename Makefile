@@ -1,5 +1,5 @@
-# Local entry points for kosadm. CI runs `lint`, `test` and `acceptance`, one
-# step per target; `build` and `vet` are the pieces a pull request can run
+# Local entry points for kosadm. CI runs `lint`, `coverage` and `acceptance`,
+# one step per target; `build` and `vet` are the pieces a pull request can run
 # without the envtest control plane.
 #
 # Nothing here pushes or publishes: the repository is the delivery.
@@ -19,7 +19,7 @@ ENVTEST_STAMP := $(ENVTEST_ASSETS)/.version
 # the post-unpack check read this same list, so a partial unpack stays unusable.
 ENVTEST_BINARIES := kube-apiserver etcd
 
-.PHONY: all build fmt-check vet lint test acceptance envtest-version envtest-assets clean
+.PHONY: all build fmt-check vet lint test coverage acceptance envtest-version envtest-assets clean
 
 all: build lint test
 
@@ -41,6 +41,11 @@ lint: fmt-check vet
 # only under `acceptance`, so a CI run does not execute them twice.
 test:
 	$(GO) test -p 1 ./pkg/... ./cmd/...
+
+# coverage runs the unit suites once and gates the statement ratio. It is the
+# same entry point a reviewer and CI use, so the number cannot drift.
+coverage:
+	./hack/coverage.sh
 
 # acceptance needs a kube-apiserver and etcd; the assets are the pinned envtest
 # release. Packages run one at a time: each case boots its own API server, and a

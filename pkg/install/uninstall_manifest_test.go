@@ -17,6 +17,7 @@ import (
 
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/adoption"
+	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
 )
 
@@ -202,5 +203,41 @@ func TestUninstall__listsAdoptionSnapshotsAndExtensionResiduals(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Object.Name != "snapshot" || entries[0].Category != LeftoverAdoptionSnapshot {
 		t.Fatalf("entries = %+v, want the adoption snapshot only", entries)
+	}
+}
+
+// TestUninstall__listsTheResidualsExtensionsDeclared pins C-29/C-54: the
+// retained and released data an extension recorded is read from its labelled
+// ConfigMap, and a malformed record is reported with the entries read so far.
+func TestUninstall__listsTheResidualsExtensionsDeclared(t *testing.T) {
+	encoded, err := extension.EncodeResiduals([]extension.Residual{
+		{Object: v1beta1.ObjectRef{Kind: "ConfigMap", Namespace: "shop", Name: "kept"}, Disposition: "retained"},
+		{Object: v1beta1.ObjectRef{Kind: "Secret", Namespace: "shop", Name: "released"}, Disposition: "released"},
+	})
+	if err != nil {
+		t.Fatalf("encode residuals: %v", err)
+	}
+	record := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "residual",
+			Namespace: "kos-system",
+			Labels:    map[string]string{extension.ResidualLabel: "true"},
+		},
+		Data: map[string]string{extension.ResidualKey: encoded},
+	}
+	uninstaller := manifestUninstaller(t, kubernetesfake.NewSimpleClientset(record))
+	entries, err := uninstaller.extensionData(context.Background())
+	if err != nil {
+		t.Fatalf("list extension data: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Category != LeftoverExtensionData || entries[1].Disposition != DispositionReleased {
+		t.Fatalf("entries = %+v, want the two residuals with their dispositions", entries)
+	}
+
+	broken := record.DeepCopy()
+	broken.Data[extension.ResidualKey] = "not-json"
+	brokenUninstaller := manifestUninstaller(t, kubernetesfake.NewSimpleClientset(broken))
+	if _, err := brokenUninstaller.extensionData(context.Background()); err == nil {
+		t.Fatal("a malformed residual manifest was accepted")
 	}
 }
