@@ -40,6 +40,35 @@ var renderedListKinds = map[schema.GroupVersionResource]string{
 	{Group: api.Group, Version: "v1beta1", Resource: "systemcomponents"}:                 "SystemComponentList",
 }
 
+// runDiscoveryResources names the classes the commands resolve kinds from.
+func runDiscoveryResources() []*metav1.APIResourceList {
+	return []*metav1.APIResourceList{
+		{
+			GroupVersion: api.Group + "/v1beta1",
+			APIResources: []metav1.APIResource{
+				{Name: "applications", Kind: "Application", Namespaced: true},
+				{Name: "systemcomponents", Kind: "SystemComponent", Namespaced: false},
+			},
+		},
+		{
+			GroupVersion: "v1",
+			APIResources: []metav1.APIResource{
+				{Name: "namespaces", Kind: "Namespace"},
+				{Name: "serviceaccounts", Kind: "ServiceAccount", Namespaced: true},
+				{Name: "services", Kind: "Service", Namespaced: true},
+				{Name: "persistentvolumeclaims", Kind: "PersistentVolumeClaim", Namespaced: true},
+			},
+		},
+		{
+			GroupVersion: "apps/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "deployments", Kind: "Deployment", Namespaced: true},
+				{Name: "daemonsets", Kind: "DaemonSet", Namespaced: true},
+			},
+		},
+	}
+}
+
 // runDefinitions serves one release definition.
 type runDefinitions struct{ items []*unstructured.Unstructured }
 
@@ -70,7 +99,7 @@ func releaseDefinition() *unstructured.Unstructured {
 // account database in a temporary file.
 func newRunCommand(t *testing.T) *commandFakes {
 	t.Helper()
-	fakes := newCommandFakes(t, nil, renderedListKinds)
+	fakes := newCommandFakes(t, runDiscoveryResources(), renderedListKinds)
 	fakes.command.loadConfig = func(string) (*rest.Config, error) {
 		return &rest.Config{Host: "https://kube.example.test:6443", CAData: []byte("authority")}, nil
 	}
