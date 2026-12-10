@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/controlplane"
 )
 
@@ -209,5 +210,94 @@ func TestDrainRecordsAFailedEviction(t *testing.T) {
 	}
 	if record.Actor != "owner" || record.Source != controlplane.SourceAPI {
 		t.Fatalf("record actor/source = %q/%q, want the caller and the API", record.Actor, record.Source)
+	}
+}
+
+// drainRecordingPods answers a fixed pod list and records every eviction the
+// drain asks for.
+type drainRecordingPods struct {
+	pods    []Pod
+	evicted []string
+}
+
+// PodsOn implements the pod source.
+func (p *drainRecordingPods) PodsOn(context.Context, string) ([]Pod, error) {
+	return p.pods, nil
+}
+
+// Evict implements the pod source and keeps what it was asked to move.
+func (p *drainRecordingPods) Evict(_ context.Context, namespace, name string) error {
+	p.evicted = append(p.evicted, namespace+"/"+name)
+	return nil
+}
+
+// drainDeployment writes one rendered workload with a desired replica count.
+func drainDeployment(namespace, name string, replicas int64) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"namespace": namespace, "name": name},
+		"spec":       map[string]any{"replicas": replicas},
+	}}
+}
+
+// TestDrain__refusesWhileANodeLocalApplicationStillRuns covers C-65's stop
+// gate: while a rendered workload of the node-local application still runs, the
+// drain refuses, names the application, and moves nothing.
+func TestDrain__refusesWhileANodeLocalApplicationStillRuns(t *testing.T) {
+	client := preflightClient(t,
+		cordonNode("node-a", true),
+		preflightUnstructured(t, preflightVolume("shop", "data", "node-a")),
+		preflightUnstructured(t, preflightApplication("shop", "web", "shop", []string{"data"},
+			[]v1beta1.ObjectRef{{Kind: "Deployment", Namespace: "shop", Name: "web"}})),
+		drainDeployment("shop", "web", 1),
+	)
+	pods := &drainRecordingPods{pods: []Pod{{Namespace: "shop", Name: "cache-1"}}}
+	service := &Service{Dynamic: client, Pods: pods}
+
+	_, failure := service.Drain(context.Background(), "node-a", "owner")
+	if failure == nil || failure.Code != controlplane.CodeConflict {
+		t.Fatalf("failure = %+v, want a refused drain", failure)
+	}
+	if !strings.Contains(failure.Message, "shop/web") {
+		t.Fatalf("failure %q does not name the running application", failure.Message)
+	}
+	if len(pods.evicted) != 0 {
+		t.Fatalf("evicted = %v, want nothing moved", pods.evicted)
+	}
+}
+
+// TestDrain__evictsMovablePodsAndRetainsTheNodeLocalOnes covers C-65's third
+// step: a movable pod goes through the eviction interface, the node-local
+// application's pod stays, and the report separates the two.
+func TestDrain__evictsMovablePodsAndRetainsTheNodeLocalOnes(t *testing.T) {
+	client := preflightClient(t,
+		cordonNode("node-a", true),
+		preflightUnstructured(t, preflightVolume("shop", "data", "node-a")),
+		preflightUnstructured(t, preflightApplication("shop", "web", "shop", []string{"data"},
+			[]v1beta1.ObjectRef{{Kind: "Deployment", Namespace: "shop", Name: "web"}})),
+	)
+	pods := &drainRecordingPods{pods: []Pod{
+		{Namespace: "shop", Name: "shop-1", WorkloadKind: "Deployment", WorkloadName: "web"},
+		{Namespace: "shop", Name: "cache-1", WorkloadKind: "Deployment", WorkloadName: "cache"},
+	}}
+	auditor := &recordingAuditor{}
+	service := &Service{Dynamic: client, Pods: pods, Auditor: auditor}
+
+	report, failure := service.Drain(context.Background(), "node-a", "owner")
+	if failure != nil {
+		t.Fatalf("drain: %v", failure)
+	}
+	if len(report.Evicted) != 1 || report.Evicted[0] != "shop/cache-1" {
+		t.Fatalf("evicted = %v, want [shop/cache-1]", report.Evicted)
+	}
+	if len(pods.evicted) != 1 || pods.evicted[0] != "shop/cache-1" {
+		t.Fatalf("the kernel was asked to evict %v, want [shop/cache-1]", pods.evicted)
+	}
+	if len(report.Retained) != 1 || report.Retained[0].Pod != "shop/shop-1" || report.Retained[0].Reason == "" {
+		t.Fatalf("retained = %+v, want shop/shop-1 with a reason", report.Retained)
+	}
+	if len(auditor.records) != 1 || auditor.records[0].Result != controlplane.ResultAccepted {
+		t.Fatalf("records = %+v, want the accepted drain", auditor.records)
 	}
 }
