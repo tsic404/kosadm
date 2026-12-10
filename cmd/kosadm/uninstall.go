@@ -42,7 +42,7 @@ func declareUninstallFlags(set *flag.FlagSet) uninstallFlags {
 // runUninstall removes an installation and prints the leftover manifest
 // (C-54). Data is kept unless the operator says otherwise: the uninstall never
 // deletes a claim, because only the volume path writes PVCs (KOSD-C-04).
-func runUninstall(args []string, out io.Writer) error {
+func (c *cli) runUninstall(args []string, out io.Writer) error {
 	set := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
 	flags := declareUninstallFlags(set)
@@ -72,11 +72,11 @@ func runUninstall(args []string, out io.Writer) error {
 	ctx, stop := signalContext()
 	defer stop()
 
-	managedConfig, err := loadConfig(*flags.kubeconfig)
+	managedConfig, err := c.loadConfig(*flags.kubeconfig)
 	if err != nil {
 		return err
 	}
-	clusterClients, err := newClients(managedConfig)
+	clusterClients, err := c.newClients(managedConfig)
 	if err != nil {
 		return err
 	}
@@ -90,7 +90,7 @@ func runUninstall(args []string, out io.Writer) error {
 		Discovery:     clusterClients.kube.Discovery(),
 	}
 	if form == install.ModeExternal {
-		controlConfig, err := loadConfig(*flags.controlPlaneKubeconfig)
+		controlConfig, err := c.loadConfig(*flags.controlPlaneKubeconfig)
 		if err != nil {
 			return err
 		}

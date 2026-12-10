@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -69,36 +68,28 @@ the backup worker a host directory its policies write to:
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "kosadm:", err)
-		code := 1
-		var coded exitError
-		if errors.As(err, &coded) {
-			code = coded.code
-		}
-		os.Exit(code)
-	}
+	os.Exit(newCLI().main(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 // run dispatches one subcommand.
-func run(args []string, out io.Writer) error {
+func (c *cli) run(args []string, out io.Writer) error {
 	if len(args) == 0 {
 		usage(os.Stderr)
 		return exitError{message: "no subcommand", code: 2}
 	}
 	switch args[0] {
 	case "install":
-		return runInstall(args[1:], out)
+		return c.runInstall(args[1:], out)
 	case "bootstrap":
-		return runBootstrap(args[1:], out)
+		return c.runBootstrap(args[1:], out)
 	case "upgrade":
-		return runUpgrade(args[1:], out)
+		return c.runUpgrade(args[1:], out)
 	case "uninstall":
-		return runUninstall(args[1:], out)
+		return c.runUninstall(args[1:], out)
 	case "rescue":
-		return runRescue(args[1:], out)
+		return c.runRescue(args[1:], out)
 	case "status":
-		return runStatus(args[1:], out)
+		return c.runStatus(args[1:], out)
 	case "help", "-h", "--help":
 		usage(out)
 		return nil

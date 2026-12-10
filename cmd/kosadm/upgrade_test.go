@@ -320,7 +320,7 @@ func TestRequireExtensionPackagesRefusesAnUnreadableExtension(t *testing.T) {
 func TestRunUpgradeRefusesAFormItDoesNotKnow(t *testing.T) {
 	for _, args := range [][]string{{"upgrade"}, {"upgrade", "bogus"}} {
 		var out bytes.Buffer
-		err := run(args, &out)
+		err := newCLI().run(args, &out)
 		var coded exitError
 		if !errors.As(err, &coded) || coded.code != 2 {
 			t.Fatalf("run(%v) = %v, want a usage error", args, err)
