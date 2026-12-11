@@ -1,0 +1,51 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/tsic404/kosd/pkg/identity"
+	"k8s.io/client-go/rest"
+
+	"github.com/tsic404/kosadm/pkg/install"
+)
+
+// cli is one command invocation. Every effect the commands have outside their
+// own packages goes through a field, so a case can run the real command over
+// clients it built: the default fields are the production functions, and
+// nothing here is mutable package state.
+type cli struct {
+	loadConfig   func(string) (*rest.Config, error)
+	newClients   func(*rest.Config) (clients, error)
+	definitions  func(string) (install.DefinitionSource, error)
+	awaitCluster func(context.Context, string, time.Duration) (*rest.Config, error)
+	openAccounts func(context.Context, string) (*identity.Service, func(), error)
+}
+
+// newCLI wires the production functions.
+func newCLI() *cli {
+	return &cli{
+		loadConfig:   loadConfig,
+		newClients:   newClients,
+		definitions:  definitions,
+		awaitCluster: awaitCluster,
+		openAccounts: openAccounts,
+	}
+}
+
+// main runs one command line and returns the process exit code.
+func (c *cli) main(args []string, stdout, stderr io.Writer) int {
+	if err := c.run(args, stdout); err != nil {
+		fmt.Fprintln(stderr, "kosadm:", err)
+		code := 1
+		var coded exitError
+		if errors.As(err, &coded) {
+			code = coded.code
+		}
+		return code
+	}
+	return 0
+}

@@ -17,7 +17,7 @@ import (
 // is allowed to delete a claim. The refusal happens before any cluster access,
 // so the case needs no API server.
 func TestUninstallRefusesToDeleteData(t *testing.T) {
-	err := runUninstall([]string{"--data", "delete"}, &bytes.Buffer{})
+	err := newCLI().runUninstall([]string{"--data", "delete"}, &bytes.Buffer{})
 	if err == nil {
 		t.Fatal("the uninstall accepted --data delete")
 	}
@@ -50,7 +50,7 @@ func TestUninstallRefusesToDeleteData(t *testing.T) {
 // the retention option is offered, so the hint cannot promise a value the
 // command refuses.
 func TestUninstallRejectsAnUnknownRetentionOption(t *testing.T) {
-	err := runUninstall([]string{"--data", "wipe"}, &bytes.Buffer{})
+	err := newCLI().runUninstall([]string{"--data", "wipe"}, &bytes.Buffer{})
 	if err == nil {
 		t.Fatal("the uninstall accepted an unknown data option")
 	}

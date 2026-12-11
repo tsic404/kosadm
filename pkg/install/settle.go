@@ -196,11 +196,14 @@ func runningJobs(ctx context.Context, client dynamic.Interface, discoveryClient 
 	if err != nil || !ok {
 		return "", err
 	}
-	items, err := listResource(ctx, client, resource, true, markers.ManagedBy)
+	items, err := listResource(ctx, client, resource, true, "")
 	if err != nil {
 		return "", err
 	}
 	for index := range items {
+		if items[index].GetLabels()[markers.ManagedBy] == "" {
+			continue
+		}
 		active, _, err := unstructured.NestedInt64(items[index].Object, "status", "active")
 		if err != nil {
 			return "", err

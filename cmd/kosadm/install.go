@@ -23,7 +23,7 @@ import (
 
 // runInstall executes the existing-cluster form, or the external-control-plane
 // form when --external is set (C-54).
-func runInstall(args []string, out io.Writer) error {
+func (c *cli) runInstall(args []string, out io.Writer) error {
 	set := flag.NewFlagSet("install", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
 	var flags installFlags
@@ -54,15 +54,15 @@ func runInstall(args []string, out io.Writer) error {
 	ctx, stop := signalContext()
 	defer stop()
 
-	managedConfig, err := loadConfig(flags.kubeconfig)
+	managedConfig, err := c.loadConfig(flags.kubeconfig)
 	if err != nil {
 		return err
 	}
-	managedClients, err := newClients(managedConfig)
+	managedClients, err := c.newClients(managedConfig)
 	if err != nil {
 		return err
 	}
-	source, err := definitions(flags.definitions)
+	source, err := c.definitions(flags.definitions)
 	if err != nil {
 		return err
 	}
@@ -76,7 +76,7 @@ func runInstall(args []string, out io.Writer) error {
 		BackupImage:    flags.backupImage,
 		BackupRoot:     flags.backupRoot,
 	}
-	accounts, closeAccounts, err := openAccounts(ctx, flags.identityDatabase)
+	accounts, closeAccounts, err := c.openAccounts(ctx, flags.identityDatabase)
 	if err != nil {
 		return err
 	}
@@ -94,7 +94,7 @@ func runInstall(args []string, out io.Writer) error {
 		plan.Mode = install.ModeExternal
 		plan.Managed = endpoint
 		plan.Address = *address
-		controlConfig, err := loadConfig(*controlPlaneKubeconfig)
+		controlConfig, err := c.loadConfig(*controlPlaneKubeconfig)
 		if err != nil {
 			return err
 		}
@@ -155,7 +155,7 @@ func runInstall(args []string, out io.Writer) error {
 // runBootstrap executes the bootstrap form: the operator's provisioning command
 // brings the run kernel up on bare hosts, then the installation fills it
 // (C-54).
-func runBootstrap(args []string, out io.Writer) error {
+func (c *cli) runBootstrap(args []string, out io.Writer) error {
 	set := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
 	var flags installFlags
@@ -186,19 +186,19 @@ func runBootstrap(args []string, out io.Writer) error {
 	if err := provision(ctx, *provisionCommand, *nodes, out); err != nil {
 		return err
 	}
-	clusterConfig, err := awaitCluster(ctx, flags.kubeconfig, *nodeTimeout)
+	clusterConfig, err := c.awaitCluster(ctx, flags.kubeconfig, *nodeTimeout)
 	if err != nil {
 		return err
 	}
-	clusterClients, err := newClients(clusterConfig)
+	clusterClients, err := c.newClients(clusterConfig)
 	if err != nil {
 		return err
 	}
-	source, err := definitions(flags.definitions)
+	source, err := c.definitions(flags.definitions)
 	if err != nil {
 		return err
 	}
-	accounts, closeAccounts, err := openAccounts(ctx, flags.identityDatabase)
+	accounts, closeAccounts, err := c.openAccounts(ctx, flags.identityDatabase)
 	if err != nil {
 		return err
 	}
@@ -608,7 +608,10 @@ func printResult(out io.Writer, plan install.Plan, result install.Result) {
 	if result.Owner != "" {
 		fmt.Fprintf(out, "First Owner: %s\n", result.Owner)
 	}
-	if result.OneTimePassword != "" {
+	// The external form never hands a credential out through this output: the
+	// accounts live in the control-plane cluster and the claim endpoint is the
+	// only way in (C-68). A credential in that result is a defect, not output.
+	if result.OneTimePassword != "" && plan.Mode != install.ModeExternal {
 		fmt.Fprintf(out, "One-time password: %s\n", result.OneTimePassword)
 		fmt.Fprintln(out, "The first sign-in must replace it.")
 	} else if plan.Mode != install.ModeExternal && result.Owner != "" {

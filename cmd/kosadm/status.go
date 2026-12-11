@@ -11,7 +11,7 @@ import (
 
 // runStatus reports the installation and component state without changing it
 // (the status module of the design's module table).
-func runStatus(args []string, out io.Writer) error {
+func (c *cli) runStatus(args []string, out io.Writer) error {
 	set := flag.NewFlagSet("status", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
 	kubeconfig := set.String("kubeconfig", "",
@@ -22,11 +22,11 @@ func runStatus(args []string, out io.Writer) error {
 		return exitError{message: err.Error(), code: 2}
 	}
 
-	config, err := loadConfig(*kubeconfig)
+	config, err := c.loadConfig(*kubeconfig)
 	if err != nil {
 		return err
 	}
-	clusterClients, err := newClients(config)
+	clusterClients, err := c.newClients(config)
 	if err != nil {
 		return err
 	}
