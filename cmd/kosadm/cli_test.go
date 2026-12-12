@@ -22,6 +22,7 @@ import (
 
 	"github.com/tsic404/kosadm/pkg/install"
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/extension"
 )
 
 // testKube is the clients a command reads through when a case needs discovery
@@ -315,8 +316,8 @@ func TestRunStatus__reportsAnAbsentAndAnInstalledControlPlane(t *testing.T) {
 		"apiVersion": api.Group + "/v1beta1",
 		"kind":       "SystemComponent",
 		"metadata":   map[string]any{"name": "demo"},
-		"status": map[string]any{"conditions": []any{map[string]any{
-			"type": "Ready", "status": "True",
+		"status": map[string]any{"phase": extension.PhaseReady, "conditions": []any{map[string]any{
+			"type": api.ConditionReconciled, "status": "True",
 		}}},
 	}}
 	fakes := newCommandFakes(t, nil, map[schema.GroupVersionResource]string{systemComponentGVR: "SystemComponentList"}, component)
