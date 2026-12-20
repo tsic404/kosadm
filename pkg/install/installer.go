@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/tsic404/kosd/pkg/approval"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/markers"
@@ -670,6 +671,18 @@ func established(crd *apiextensionsv1.CustomResourceDefinition) bool {
 // own namespace (C-04). They live in the cluster the control plane acts on,
 // which is the managed cluster for every form.
 func (i *Installer) createPermissions(ctx context.Context) error {
+	if i.plan.ApprovalLedgerMigration {
+		if err := InitializeApprovalLedger(ctx, i.config.Dynamic, i.plan.Namespace); err != nil {
+			return err
+		}
+	}
+	// A clean install writes the revision 0 empty ledger into the run
+	// registration it creates. The CLI preflight supplies this for its own
+	// path; a direct library call must produce the same ready state, or the
+	// installation it leaves behind is invalid for a later upgrade (ADM-C-71).
+	if i.plan.ApprovalLedgerInit == nil && !i.plan.ApprovalLedgerMigration {
+		i.plan.ApprovalLedgerInit = approval.InitialLedger()
+	}
 	groups, err := ExistingExtensionGroups(ctx, i.config.Dynamic)
 	if err != nil {
 		return err
@@ -939,15 +952,41 @@ func (i *Installer) waitWindow(ctx context.Context, classes []schema.GroupKind) 
 }
 
 // rollback removes what this run created, newest first. It runs after any
-// failed step, including an injected one (C-54, C-58).
+// failed step, including an injected one (C-54, C-58). A workload update or
+// readiness failure keeps the run registration and its namespace so the
+// approval ledger survives for a retry (ADM-C-71).
 func (i *Installer) rollback(ctx context.Context) error {
+	retainLedger := i.plan.Mode != ModeExternal && approvalLedgerRetainedOnStop(i.stopped)
 	problems := make([]error, 0)
 	for index := len(i.created) - 1; index >= 0; index-- {
+		if retainLedger && retainsApprovalLedger(i.created[index]) {
+			continue
+		}
 		if err := i.remove(ctx, i.created[index]); err != nil {
 			problems = append(problems, err)
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// approvalLedgerRetainedOnStop reports the failure points where a retained
+// approval ledger is part of the installation contract (ADM-C-71).
+func approvalLedgerRetainedOnStop(step string) bool {
+	switch step {
+	case StepNodeAgent, StepControlPlane, StepReady:
+		return true
+	default:
+		return false
+	}
+}
+
+// retainsApprovalLedger names the two created objects that carry a retained
+// ledger: the run registration ConfigMap and the namespace it lives in.
+func retainsApprovalLedger(created createdObject) bool {
+	if created.isNamespace {
+		return true
+	}
+	return created.gvr.Resource == "configmaps" && created.name == ControllerRuntimeConfigMap
 }
 
 // remove deletes one created object and waits until it is gone.

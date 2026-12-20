@@ -88,22 +88,42 @@ kosadm status [--namespace <名称>]
 
 ```bash
 # 纯平台升级：不传库参数，沿用安装写下的投递（库路径与节点固定）
-kosadm upgrade platform  --definitions <CRD 目录> --image <控制面镜像> \
+kosadm upgrade platform  --definitions <CRD 目录> --image <仓库名>@sha256:<64位小写十六进制摘要> \
                          --node-agent-image <节点代理镜像> \
                          --installed-framework <版本>... \
                          --package <包引用>=<本地文件>...
 ```
 
 `upgrade platform` 先替换对象定义、再替换控制面，并按 `pkg/install.Render` 重渲染节点代理
-DaemonSet；`--image` 与 `--node-agent-image` 都必须指向实际可拉取的发行镜像。`--installed-framework`
+DaemonSet；`--image` 必须用摘要固定，它与 `--node-agent-image` 都必须指向实际可拉取的发行镜像。`--installed-framework`
 与每个已安装组件对应的 `--package` 都是必需输入：替换对象定义前先判断这次发行是否移除仍有扩展
 依赖的框架 API 版本，仍有依赖则整次升级不发起并列出依赖者；漏给某个已安装组件的包时同样不发起，
 而不是把该扩展当作不依赖。
 
+目标控制面镜像（`--image`）在同集群（含原引导安装）与外置形态（`--external`）都必填，没有 CLI 或
+发行默认，也不从当前 Deployment、Pod 或 `imageID` 推断；既有 `DefaultImage` 只服务安装，不作为升级
+默认。引用格式为 `<仓库名>@sha256:<64 位小写十六进制>`，可同时带合法标签但按摘要定位、渲染时保留
+原引用。省略参数、单次空值、重复参数、语法非法（空白、空仓库名、多重 `@`、空摘要、算法非
+`sha256`、摘要非 64 位小写十六进制）以及语法合法但无摘要（仅仓库名或仅标签）都在读取集群配置、
+安装状态、批准文件与能力索引之前拒绝，也早于 `--shared-class-delete-approvals` 的检查；只报首个
+失败，退出码 2，stderr 含对应稳定 code 与 `--image`：省略或空值为 `PlatformUpgradeImageRequired`，
+重复或语法非法为 `PlatformUpgradeImageInvalid`，无摘要为 `PlatformUpgradeImageDigestRequired`。
+
+升级计划和最终提交的 `Deployment/kos-control-plane` 模板中唯一 `name=kos-control-plane` 的容器即
+该目标引用。同集群升级用这份目标模板的 digest 查询内嵌能力索引，当前 Deployment 的 digest 只用于
+`status` 取证，不替代目标摘要；目标为 `unknown` 或明确 `unsupported` 时以
+`SharedDeleteApprovalUnsupported` 拒绝且不写入，即使未传批准文件也不放行。外置形态固定目标镜像，
+不运行同集群批准能力门禁，但仍拒绝非空共享类删除批准清单。
+
+**旧调用迁移**：旧发行中省略 `--image`（或只给标签）的 `kosadm upgrade platform` 调用（含自动化
+脚本）不再可用，因为旧标签默认值不再作为升级目标。升级前先从所选发行的发布记录（自建制品用其
+构建或推送记录）核对控制面镜像仓库名与完整 manifest digest，再把每次调用补成
+`--image <仓库名>@sha256:<摘要>`（完整摘要引用）；修正后仍按其余预检与能力判定执行。
+
 ### 节点维护升级
 
 ```bash
-kosadm upgrade platform  --definitions <CRD 目录> --image <控制面镜像> \
+kosadm upgrade platform  --definitions <CRD 目录> --image <仓库名>@sha256:<64位小写十六进制摘要> \
                          --node-agent-image <节点代理镜像> \
                          --identity-database <控制面数据库> \
                          [--control-plane-node <节点>] \
@@ -123,9 +143,12 @@ kosadm upgrade platform  --definitions <CRD 目录> --image <控制面镜像> \
 给定时必须等于命令实际运行的节点。纯平台升级（不带 `--node`）不需要它：不传时沿用安装写在
 控制面工作负载上的投递，把操作者引向本机同名副本反而会改动另一份库。
 
-`--image` 与 `--node-agent-image` 省略时分别填回默认引用；升级会替换控制面工作负载和节点代理
-DaemonSet，不会沿用已安装的镜像。两个镜像都必须可拉取再开始；使用自有或私仓制品时显式给出
-两个参数。没有可拉取镜像时不要开始升级。升级不会创建发行制品。
+`--image` 必填且必须用 `@sha256:<64位小写 hex>` 摘要固定，以便升级前核对目标控制面的共享类删除
+能力；省略、只给标签或引用格式错误都按上节的 `PlatformUpgradeImage*` code 在任何写入前拒绝。
+`--node-agent-image` 省略时填回默认引用。
+升级会替换控制面工作负载和节点代理 DaemonSet，不会沿用已安装的镜像。两个镜像都必须可拉取再
+开始；使用自有或私仓制品时显式给出两个参数。没有可拉取镜像时不要开始升级。升级不会创建发行
+制品。
 
 ### 扩展升级
 

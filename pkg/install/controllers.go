@@ -3,6 +3,7 @@ package install
 import (
 	"fmt"
 
+	"github.com/tsic404/kosd/pkg/approval"
 	"github.com/tsic404/kosd/pkg/controllerbackend"
 )
 
@@ -64,11 +65,20 @@ type ControllerClass = controllerbackend.Class
 // late backend appears (KOSD-C-116); the resident loop is the only producer of
 // backend objects (ADR-051).
 func controllerEntryDocuments(plan Plan) ([]Document, error) {
-	rendered, err := controllerbackend.Documents(controllerbackend.Spec{
+	spec := controllerbackend.Spec{
 		Namespace:    plan.Namespace,
 		Install:      plan.Namespace,
 		Applications: plan.Applications,
-	})
+	}
+	if plan.ApprovalLedgerInit != nil {
+		data, err := approval.LedgerData(*plan.ApprovalLedgerInit)
+		if err != nil {
+			return nil, fmt.Errorf("render the initial approval ledger: %w", err)
+		}
+		data[approval.DiagnosticsKey] = "[]"
+		spec.ApprovalData = data
+	}
+	rendered, err := controllerbackend.Documents(spec)
 	if err != nil {
 		return nil, fmt.Errorf("render the controller credential entry: %w", err)
 	}

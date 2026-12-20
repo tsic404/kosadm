@@ -143,6 +143,8 @@ func TestPlatformFlagsRefuseAnUpgradeItCannotHonour(t *testing.T) {
 		{"node without the control-plane database", platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}, nodes: repeated{"node-a"}, version: "v1.38.0"}},
 		{"external flags on the existing form", platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}, address: "http://127.0.0.1:8080"}},
 		{"external form without the control-plane kubeconfig", platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}, external: true}},
+		{"platform upgrade without an image", platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}}},
+		{"platform upgrade with a tag-only image", platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}, image: "ghcr.io/kos/kos-control-plane:v0.1.0"}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -151,7 +153,7 @@ func TestPlatformFlagsRefuseAnUpgradeItCannotHonour(t *testing.T) {
 			}
 		})
 	}
-	valid := platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}, nodes: repeated{"node-a"}, version: "v1.38.0", downtime: "10m", identityDatabase: "kos.db", controlPlaneNode: "node-a"}
+	valid := platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}, image: supportedUpgradeControlPlaneImage, nodes: repeated{"node-a"}, version: "v1.38.0", downtime: "10m", identityDatabase: "kos.db", controlPlaneNode: "node-a"}
 	if err := valid.validate(); err != nil {
 		t.Fatalf("a complete platform upgrade was refused: %v", err)
 	}
@@ -164,7 +166,7 @@ func TestPlatformFlagsRefuseAnUpgradeItCannotHonour(t *testing.T) {
 // error, on a single node as well, which is a contract change the release never
 // declared (ADM-C-55).
 func TestPlatformFlagsKeepAPlatformOnlyUpgradeUsable(t *testing.T) {
-	platformOnly := platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}}
+	platformOnly := platformFlags{definitions: "definitions", installedFrameworks: repeated{"1.0"}, image: supportedUpgradeControlPlaneImage}
 	if err := platformOnly.validate(); err != nil {
 		t.Fatalf("a platform-only upgrade was refused: %v", err)
 	}
@@ -188,6 +190,7 @@ func TestPlatformUpgradeKeepsTheDatabaseDelivery(t *testing.T) {
 	flags := platformFlags{
 		definitions:         "definitions",
 		installedFrameworks: repeated{"1.0"},
+		image:               supportedUpgradeControlPlaneImage,
 		owner:               "owner",
 		identityDatabase:    path,
 		controlPlaneNode:    "node-a",
@@ -341,12 +344,12 @@ func TestUpgradeFailureCarriesTheFlowMessage(t *testing.T) {
 // TestUpgradePlanKeepsTheInstallNamespace checks that an upgrade plan names the
 // installation's own namespace, not a second one (C-54).
 func TestUpgradePlanKeepsTheInstallNamespace(t *testing.T) {
-	flags := platformFlags{definitions: "definitions", owner: "owner"}
+	flags := platformFlags{definitions: "definitions", owner: "owner", image: supportedUpgradeControlPlaneImage}
 	plan, err := flags.plan(nil)
 	if err != nil {
 		t.Fatalf("build the plan: %v", err)
 	}
-	if plan.Namespace != install.DefaultNamespace || plan.Image != install.DefaultImage {
+	if plan.Namespace != install.DefaultNamespace || plan.Image != supportedUpgradeControlPlaneImage {
 		t.Fatalf("plan = %+v, want the installation defaults", plan)
 	}
 }

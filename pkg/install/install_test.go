@@ -881,6 +881,10 @@ func TestRenderReadGrantControllerCarriesThePackageChannel(t *testing.T) {
 	if !hasPackageVolume(volumes) {
 		t.Fatalf("volumes = %v, want the host package directory", volumes)
 	}
+	strategy, _, _ := unstructured.NestedString(deployment.Object, "spec", "strategy", "type")
+	if strategy != "Recreate" {
+		t.Fatalf("strategy = %q, want Recreate so a replacement stops the old workload first", strategy)
+	}
 }
 
 // TestPlanNormalizeExtensionGroups rejects a group that is not a DNS

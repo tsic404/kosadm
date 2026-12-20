@@ -20,6 +20,15 @@ import (
 	"github.com/tsic404/kosd/pkg/identity"
 )
 
+const supportedUpgradeControlPlaneImage = "ghcr.io/kos/kos-control-plane@" + fixtureControlPlaneDigest
+
+func newUpgradeRunCommand(t *testing.T) *commandFakes {
+	t.Helper()
+	fakes := newRunCommand(t)
+	seedRunRegistration(t, fakes)
+	return fakes
+}
+
 // TestRunUpgradePlatform__replacesTheReleaseWithoutTouchingNodes pins the
 // no-node form: the command reads the release, judges the installed framework,
 // replaces the definitions and the control plane, and reports the result
@@ -27,9 +36,10 @@ import (
 func TestRunUpgradePlatform__replacesTheReleaseWithoutTouchingNodes(t *testing.T) {
 	original := hostName
 	t.Cleanup(func() { hostName = original })
-	fakes := newRunCommand(t)
+	fakes := newUpgradeRunCommand(t)
 	code, stdout, stderr := runCommand(t, fakes.command,
 		"upgrade", "platform",
+		"--image", supportedUpgradeControlPlaneImage,
 		"--definitions", t.TempDir(),
 		"--installed-framework", "kos.tsic.top/v1beta1")
 	if code != 0 {
@@ -46,9 +56,10 @@ func TestRunUpgradePlatform__replacesTheReleaseWithoutTouchingNodes(t *testing.T
 func TestRunUpgradePlatform__refusesADatabaseThePayloadDoesNotServe(t *testing.T) {
 	original := hostName
 	t.Cleanup(func() { hostName = original })
-	fakes := newRunCommand(t)
+	fakes := newUpgradeRunCommand(t)
 	code, _, stderr := runCommand(t, fakes.command,
 		"upgrade", "platform",
+		"--image", supportedUpgradeControlPlaneImage,
 		"--definitions", t.TempDir(),
 		"--installed-framework", "kos.tsic.top/v1beta1",
 		"--node", "kos-a",
@@ -67,7 +78,7 @@ var _ = os.Stat
 func TestRunUpgradePlatform__maintainsTheNamedNode(t *testing.T) {
 	original := hostName
 	t.Cleanup(func() { hostName = original })
-	fakes := newRunCommand(t)
+	fakes := newUpgradeRunCommand(t)
 	database := filepath.Join(t.TempDir(), "kos.db")
 	store, err := identity.Open(context.Background(), identity.OpenOptions{Path: database})
 	if err != nil {
@@ -98,6 +109,7 @@ func TestRunUpgradePlatform__maintainsTheNamedNode(t *testing.T) {
 	})
 	code, stdout, stderr := runCommand(t, fakes.command,
 		"upgrade", "platform",
+		"--image", supportedUpgradeControlPlaneImage,
 		"--definitions", t.TempDir(),
 		"--installed-framework", "kos.tsic.top/v1beta1",
 		"--node", "kos-a",
@@ -167,7 +179,7 @@ func TestRunUpgradePlatform__printsItsOwnBlockedPreflightAndLeavesTheRecordAlone
 	t.Cleanup(func() { hostName = original })
 	hostName = func() (string, error) { return "kos-a", nil }
 
-	fakes := newRunCommand(t)
+	fakes := newUpgradeRunCommand(t)
 	database := filepath.Join(t.TempDir(), "kos.db")
 	store, err := identity.Open(context.Background(), identity.OpenOptions{Path: database})
 	if err != nil {
@@ -201,6 +213,7 @@ func TestRunUpgradePlatform__printsItsOwnBlockedPreflightAndLeavesTheRecordAlone
 	seededActions := len(fakes.dynamic.Actions())
 	code, stdout, stderr := runCommand(t, fakes.command,
 		"upgrade", "platform",
+		"--image", supportedUpgradeControlPlaneImage,
 		"--definitions", t.TempDir(),
 		"--installed-framework", "kos.tsic.top/v1beta1",
 		"--node", "kos-a",
@@ -267,7 +280,7 @@ func TestRunUpgradePlatform__refusesAnUnusableDatabaseWithoutWriting(t *testing.
 	for _, testCase := range cases {
 		name, database, wantCode := testCase.name, testCase.database, testCase.wantCode
 		t.Run(name, func(t *testing.T) {
-			fakes := newRunCommand(t)
+			fakes := newUpgradeRunCommand(t)
 			node := &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "v1", "kind": "Node",
 				"metadata": map[string]any{"name": "kos-a"},
@@ -279,6 +292,7 @@ func TestRunUpgradePlatform__refusesAnUnusableDatabaseWithoutWriting(t *testing.
 			before := baselineOf(fakes)
 			code, _, stderr := runCommand(t, fakes.command,
 				"upgrade", "platform",
+				"--image", supportedUpgradeControlPlaneImage,
 				"--definitions", t.TempDir(),
 				"--installed-framework", "kos.tsic.top/v1beta1",
 				"--node", "kos-a",

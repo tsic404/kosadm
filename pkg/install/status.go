@@ -33,6 +33,8 @@ type Status struct {
 	Definitions []string
 	// Components are the installed system components, ordered by name.
 	Components []ComponentStatus
+	// SharedClassDeleteApprovals is the ADM-C-71 installation approval report.
+	SharedClassDeleteApprovals SharedClassDeleteApprovalsStatus
 }
 
 // WorkloadStatus is one workload's rollout at read time.
@@ -102,6 +104,11 @@ func (r *StatusReader) Read(ctx context.Context) (Status, error) {
 		return status, err
 	}
 	status.ControlPlane = workload
+	approvalStatus, err := ReadInstallationStatus(ctx, r.Kube, r.Dynamic, namespace, EmbeddedCapabilityIndex())
+	if err != nil {
+		return status, err
+	}
+	status.SharedClassDeleteApprovals = approvalStatus
 	definitions, err := r.definitions(ctx)
 	if err != nil {
 		return status, err

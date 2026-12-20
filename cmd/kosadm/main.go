@@ -117,6 +117,7 @@ type installFlags struct {
 	quietWindow      time.Duration
 	settleTimeout    time.Duration
 	nodeAgentTimeout time.Duration
+	approvals        approvalFileFlag
 }
 
 // registerInstall adds the shared flags to one command.
@@ -151,6 +152,8 @@ func (f *installFlags) register(set *flag.FlagSet) {
 		"how long the installation waits for every reconciled object")
 	set.DurationVar(&f.nodeAgentTimeout, "node-agent-timeout", install.DefaultNodeAgentTimeout,
 		"how long the installation waits for the node agent to run on every node")
+	set.Var(&f.approvals, "shared-class-delete-approvals",
+		"local UTF-8 JSON file of shared-class single-object delete approvals; at most once")
 }
 
 // repeated collects a flag that may appear more than once.

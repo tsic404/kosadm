@@ -133,6 +133,11 @@ func Upgrade(ctx context.Context, config UpgradeConfig) (UpgradeResult, error) {
 			return result, FrameworkBlockedError{Preflight: preflight}
 		}
 	}
+	if plan.ApprovalLedgerMigration {
+		if err := InitializeApprovalLedger(ctx, config.Dynamic, plan.Namespace); err != nil {
+			return result, err
+		}
+	}
 	if err := applyDefinitions(ctx, config, definitions, &result); err != nil {
 		return result, err
 	}
@@ -220,6 +225,13 @@ const (
 func applyDocuments(ctx context.Context, cluster string, client dynamic.Interface, documents []Document, result *UpgradeResult) error {
 	for _, document := range documents {
 		if document.GVR.Resource == "namespaces" {
+			continue
+		}
+		// The run registration and credential binding are resident-owned:
+		// kosadm never replaces the accepted ledger or the backends the
+		// resident loop reconciled (KOSD-C-125, ADM-C-71).
+		if document.GVR.Resource == "configmaps" &&
+			(document.Object.GetName() == ControllerRuntimeConfigMap || document.Object.GetName() == CredentialBindingConfigMap) {
 			continue
 		}
 		if err := applyDocument(ctx, client, document); err != nil {

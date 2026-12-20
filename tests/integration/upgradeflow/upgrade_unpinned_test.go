@@ -347,6 +347,7 @@ func installedControlPlane(t *testing.T) (*harness.Cluster, install.DatabaseDeli
 		"--kubeconfig", writeKubeconfig(t, cluster),
 		"--definitions", harness.CRDDirectory(t),
 		"--installed-framework", "1.0",
+		"--image", harness.SupportedControlPlaneImage,
 	}
 	return cluster, database, binary, platform
 }

@@ -167,6 +167,26 @@ func kubernetesClients(fakes *commandFakes) *kubernetesfake.Clientset {
 	)
 }
 
+// seedRunRegistration seeds the run registration an installed release keeps
+// before approvals are migrated into it.
+func seedRunRegistration(t *testing.T, fakes *commandFakes) {
+	t.Helper()
+	registration := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      install.ControllerRuntimeConfigMap,
+			"namespace": install.DefaultNamespace,
+		},
+		"data": map[string]any{"controllers": "[]"},
+	}}
+	_, err := fakes.dynamic.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).
+		Namespace(install.DefaultNamespace).Create(context.Background(), registration, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("seed the run registration: %v", err)
+	}
+}
+
 // apiextensionsClients seeds an empty definition store.
 func apiextensionsClients(fakes *commandFakes) *apiextensionsfake.Clientset {
 	return apiextensionsfake.NewSimpleClientset()

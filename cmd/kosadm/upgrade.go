@@ -45,12 +45,19 @@ Usage:
 
 The platform form reads the release the same way an installation does:
   --definitions <dir>        directory of the release's object definition manifests
-  --image <image>            control-plane image of the release
+  --image <reference>        target control-plane image as
+                             <repository>@sha256:<64 lowercase hex digits>;
+                             required for same-cluster and --external upgrades,
+                             omitting it (or giving a tag or name without a
+                             digest) is rejected before any cluster or approval
+                             read
   --backup-image <ref>        backup component image of the release, pinned by
                              sha256 digest; empty leaves the kernel's default
                              of none
   --backup-root <dir>         host directory the backup worker reaches volume
                              data under; empty selects the pinned default
+  --shared-class-delete-approvals <file>  local UTF-8 JSON list of shared-class
+                             single-object delete approvals; at most once
   --node <name>              node the upgrade takes out; repeatable
   --version <version>        version the nodes report when the operator finished them
   --downtime <duration>      declared per-node downtime estimate, for example 15m
@@ -99,6 +106,7 @@ type platformFlags struct {
 	namespace              string
 	owner                  string
 	image                  string
+	images                 repeated
 	nodeAgentImage         string
 	backupImage            string
 	backupRoot             string
@@ -116,6 +124,7 @@ type platformFlags struct {
 	managedServer          string
 	managedAuthority       string
 	address                string
+	approvals              approvalFileFlag
 }
 
 // register adds the platform form's flags to one command.
@@ -127,7 +136,8 @@ func (f *platformFlags) register(set *flag.FlagSet) {
 	set.StringVar(&f.namespace, "namespace", install.DefaultNamespace,
 		"namespace the installation created for itself")
 	set.StringVar(&f.owner, "owner", "owner", "login name of the first Owner")
-	set.StringVar(&f.image, "image", "", "control-plane image of the release; empty selects the pinned default")
+	set.Var(&imageFlag{occurrences: &f.images, last: &f.image}, "image",
+		"target control-plane image as <repository>@sha256:<64 lowercase hex digits>; required for same-cluster and --external upgrades, omitting --image is rejected")
 	set.StringVar(&f.nodeAgentImage, "node-agent-image", "",
 		"node-agent image of the release; empty selects the pinned default")
 	set.StringVar(&f.backupImage, "backup-image", "",
@@ -160,6 +170,8 @@ func (f *platformFlags) register(set *flag.FlagSet) {
 	set.StringVar(&f.managedAuthority, "managed-authority", "",
 		"PEM bundle the control plane verifies the managed cluster with; empty reads it from --kubeconfig")
 	set.StringVar(&f.address, "address", "", "address the control plane answers on its own host (external form)")
+	set.Var(&f.approvals, "shared-class-delete-approvals",
+		"local UTF-8 JSON file of shared-class single-object delete approvals; at most once")
 }
 
 // validate refuses a platform upgrade the flow cannot honour.
@@ -185,11 +197,70 @@ func (f *platformFlags) validate() error {
 	if f.external && f.controlPlaneKubeconfig == "" {
 		return exitError{message: "--external needs --control-plane-kubeconfig: the cluster that runs the control plane", code: 2}
 	}
+	return f.validateTargetImage()
+}
+
+// imageFlag records every --image occurrence so a repeated target is refused
+// as invalid instead of silently keeping the last value (ADM-C-72).
+type imageFlag struct {
+	occurrences *repeated
+	last        *string
+}
+
+func (f *imageFlag) String() string {
+	if f == nil || f.last == nil {
+		return ""
+	}
+	return *f.last
+}
+
+func (f *imageFlag) Set(value string) error {
+	if f.occurrences != nil {
+		*f.occurrences = append(*f.occurrences, value)
+	}
+	if f.last != nil {
+		*f.last = value
+	}
+	return nil
+}
+
+// imageInputs returns the raw --image values the command line supplied.
+func (f *platformFlags) imageInputs() []string {
+	if len(f.images) > 0 {
+		return f.images
+	}
+	if f.image != "" {
+		return []string{f.image}
+	}
+	return nil
+}
+
+// validateTargetImage checks the explicit target image of a platform upgrade
+// (ADM-C-72). It runs after the command shape checks and before any cluster,
+// approval or capability-index read, and reports only the first failure.
+func (f *platformFlags) validateTargetImage() error {
+	inputs := f.imageInputs()
+	if len(inputs) == 0 || (len(inputs) == 1 && inputs[0] == "") {
+		return exitError{message: install.PlatformUpgradeImageRequired + ": --image is required and must name the target control-plane image as <repository>@sha256:<64 lowercase hex digits>; omitting --image is rejected", code: 2}
+	}
+	if len(inputs) > 1 {
+		return exitError{message: install.PlatformUpgradeImageInvalid + ": --image may be given only once; name one target control-plane image as <repository>@sha256:<64 lowercase hex digits>", code: 2}
+	}
+	kind, _ := install.ClassifyImageReference(inputs[0])
+	switch kind {
+	case install.ImageReferenceInvalid:
+		return exitError{message: install.PlatformUpgradeImageInvalid + ": --image is not a valid image reference; write it as <repository>@sha256:<64 lowercase hex digits>", code: 2}
+	case install.ImageReferenceUnpinned:
+		return exitError{message: install.PlatformUpgradeImageDigestRequired + ": --image must pin the control-plane image by @sha256:<64 lowercase hex digits>; a repository or tag alone cannot be an upgrade target", code: 2}
+	}
 	return nil
 }
 
 // plan builds the release plan of the upgrade.
 func (f *platformFlags) plan(endpoint func() (install.ManagedEndpoint, error)) (install.Plan, error) {
+	if install.ImageReferenceDigest(f.image) == "" {
+		return install.Plan{}, fmt.Errorf("--image must name a control-plane image pinned by @sha256 digest")
+	}
 	plan := install.Plan{
 		Mode:           install.ModeExisting,
 		Namespace:      f.namespace,
@@ -233,10 +304,17 @@ func (c *cli) runUpgradePlatform(args []string, out io.Writer) error {
 	set.SetOutput(os.Stderr)
 	var flags platformFlags
 	flags.register(set)
-	if err := set.Parse(args); err != nil {
+	set.Usage = func() { upgradePlatformUsage(set, out) }
+	if err := set.Parse(completeMissingFlagValue(set, args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return exitError{message: err.Error(), code: 2}
 	}
 	if err := flags.validate(); err != nil {
+		return err
+	}
+	if err := validateApprovalFlagShape(set, args); err != nil {
 		return err
 	}
 
@@ -265,6 +343,7 @@ func (c *cli) runUpgradePlatform(args []string, out io.Writer) error {
 	// must name a node of the cluster that runs it; otherwise the new pod
 	// starts where the file is not and the accounts are gone.
 	workloadKube := managedClients.kube
+	workloadDynamic := managedClients.dynamic
 	var controlPlane *install.Cluster
 	if flags.external {
 		controlConfig, err := c.loadConfig(flags.controlPlaneKubeconfig)
@@ -276,12 +355,20 @@ func (c *cli) runUpgradePlatform(args []string, out io.Writer) error {
 			return fmt.Errorf("build the control-plane cluster clients: %w", err)
 		}
 		workloadKube = controlPlane.Kube
+		workloadDynamic = controlPlane.Dynamic
 	}
 	// The upgrade rewrites the workload the installation put there, so it has to
 	// keep the database delivery that workload serves: rendering without it
 	// would point the new pod at the image's own empty database and lose every
-	// account, the first Owner included (C-54, C-63).
+	// account, the first Owner included (C-54, C-63). The delivery is judged
+	// before the approval preflight, so the operator's database refusal is the
+	// first refusal named.
 	plan, err = settleUpgradeDelivery(ctx, workloadKube, plan, flags)
+	if err != nil {
+		return err
+	}
+	plan, _, err = install.PreflightSharedClassDeleteApprovals(ctx, workloadKube, workloadDynamic, plan,
+		flags.approvals.set, flags.approvals.path, true, c.capability())
 	if err != nil {
 		return err
 	}
@@ -348,6 +435,25 @@ func (c *cli) runUpgradePlatform(args []string, out io.Writer) error {
 	}
 	printNodeResults(out, run)
 	return nil
+}
+
+// upgradePlatformUsage prints the platform form's surface: the explicit
+// digest-pinned target image every form requires (ADM-C-72).
+func upgradePlatformUsage(set *flag.FlagSet, out io.Writer) {
+	fmt.Fprint(out, `Usage: kosadm upgrade platform [flags]
+
+Replace the platform's object definitions and then its control plane.
+The target control-plane image is explicit for the same-cluster and the
+--external form: pass --image <repository>@sha256:<64 lowercase hex digits>.
+Omitting --image is rejected, and a repository or tag without a digest is
+rejected too; a valid tag may accompany the digest but never replaces it.
+No default or installed image is used as the upgrade target.
+
+Flags:
+`)
+	set.SetOutput(out)
+	set.PrintDefaults()
+	set.SetOutput(os.Stderr)
 }
 
 // settleUpgradeDelivery decides the database delivery the upgrade will render,
