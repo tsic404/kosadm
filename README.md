@@ -30,8 +30,6 @@ go build -o kosadm ./cmd/kosadm
 
 本仓没有 release 制品；安装需要实际可拉取的控制面与节点代理镜像，默认引用
 `ghcr.io/tsic404/kos-control-plane:v0.1.0` 与 `ghcr.io/tsic404/kos-node:v0.1.0` 需由发布方提供。
-尚未发布时，可用[发行装配](docs/release.md)从固定提交构建并推送一套可核对的镜像与对象定义，
-安装时用 `--image` 与 `--node-agent-image` 指向其摘要引用。
 
 安装需要：
 
@@ -77,7 +75,6 @@ go build -o kosadm ./cmd/kosadm
 | 需要 | 读 |
 |---|---|
 | 完整参数、安装形态、数据库与节点固定、升级与卸载流程 | [docs/operations.md](docs/operations.md) |
-| 从固定提交装配镜像与对象定义、最短部署 | [docs/release.md](docs/release.md) |
 | 构建、单测、覆盖率与集成测试 | [docs/development.md](docs/development.md) |
 
 ## 构建与测试
