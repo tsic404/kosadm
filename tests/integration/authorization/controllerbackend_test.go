@@ -38,7 +38,7 @@ func TestControllerBackendGrants__LandInApprovedNamespaces(t *testing.T) {
 			ServiceAccount: "kos-notification-controller",
 			Namespace:      namespace,
 			Manages: []controllerbackend.Class{{
-				Group: "widgets.example.test", Kind: "Widget", Resource: "widgets", Namespaced: true,
+				Group: "widgets.example.test", Kind: "Widget", Resource: "widgets", Namespaced: true, Exclusive: true,
 			}},
 		}},
 	}

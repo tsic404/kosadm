@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/approval"
 )
 
 // Names the installation writes. The control-plane workload and its service
@@ -36,8 +37,9 @@ const (
 	// WriteExecutorPort is where the executor accepts one write inside the
 	// cluster.
 	WriteExecutorPort = 9444
-	// DefaultImage is the control-plane image a plan that names none renders.
-	// It is pinned rather than floating, so an installation is reproducible.
+	// DefaultImage is the control-plane image an installation plan that names
+	// none renders. It is pinned rather than floating, so an installation is
+	// reproducible. A platform upgrade names its target image by digest.
 	DefaultImage = "ghcr.io/tsic404/kos-control-plane:v0.1.0"
 	// DefaultNodeAgentImage is the node-agent image a plan that names none
 	// renders. It is pinned for the same reason as DefaultImage.
@@ -216,6 +218,15 @@ type Plan struct {
 	// database it wrote. Nil renders no delivery, which leaves the workload on
 	// the image's own database.
 	Database *DatabaseDelivery
+	// ApprovalArgument is the canonical -shared-class-delete-approvals value
+	// rendered onto authorize-reads; empty omits the parameter (ADM-C-71).
+	ApprovalArgument string
+	// ApprovalLedgerInit, when non-nil, initializes the pre-created run
+	// registration with this ledger during a clean install.
+	ApprovalLedgerInit *approval.Ledger
+	// ApprovalLedgerMigration asks an upgrade to write the revision 0 empty
+	// ledger into the existing run registration of an old release.
+	ApprovalLedgerMigration bool
 }
 
 // Normalize fills the defaults and refuses a plan the install cannot honour.

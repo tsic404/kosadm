@@ -64,6 +64,7 @@ func TestStatusReportsTheInstallationAndItsComponents(t *testing.T) {
 		runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{
 			{Group: api.Group, Version: v1beta1.Version, Resource: resource}: "SystemComponentList",
+			{Version: "v1", Resource: "configmaps"}:                          "ConfigMapList",
 		},
 		component("demo-widgets", extension.PhaseUnavailable, map[string]any{
 			"type": api.ConditionReconciled, "status": "False", "reason": "DependencyMissing",
@@ -74,6 +75,15 @@ func TestStatusReportsTheInstallationAndItsComponents(t *testing.T) {
 		component("demo-stale", extension.PhaseReady, map[string]any{
 			"type": "Ready", "status": "True",
 		}),
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":      ControllerRuntimeConfigMap,
+				"namespace": DefaultNamespace,
+			},
+			"data": map[string]any{"controllers": "[]"},
+		}},
 	)
 
 	reader, err := NewStatusReader(kube, extensions, dynamic)

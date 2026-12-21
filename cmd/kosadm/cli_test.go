@@ -224,6 +224,16 @@ func TestCommand__refusesIncompleteUsageBeforeAnyClient(t *testing.T) {
 			want: "belong to --external",
 		},
 		{
+			name: "platform upgrade without a target image",
+			args: []string{"upgrade", "platform", "--definitions", "defs", "--installed-framework", "kos.tsic.top/v1beta1"},
+			want: "--image is required",
+		},
+		{
+			name: "platform upgrade with a tag-only target image",
+			args: []string{"upgrade", "platform", "--definitions", "defs", "--installed-framework", "kos.tsic.top/v1beta1", "--image", "ghcr.io/kos/kos-control-plane:v0.1.0"},
+			want: "--image must pin",
+		},
+		{
 			name: "uninstall naming the external form without its kubeconfig",
 			args: []string{"uninstall", "--mode", "external-control-plane"},
 			want: "--mode external-control-plane needs --control-plane-kubeconfig",
@@ -321,6 +331,7 @@ func TestRunStatus__reportsAnAbsentAndAnInstalledControlPlane(t *testing.T) {
 		}}},
 	}}
 	fakes := newCommandFakes(t, nil, map[schema.GroupVersionResource]string{systemComponentGVR: "SystemComponentList"}, component)
+	seedRunRegistration(t, fakes)
 	fakes.kube.Clientset = kubernetesfake.NewSimpleClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kos-system"}},
 		&appsv1.Deployment{

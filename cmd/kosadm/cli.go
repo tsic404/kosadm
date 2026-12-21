@@ -23,17 +23,29 @@ type cli struct {
 	definitions  func(string) (install.DefinitionSource, error)
 	awaitCluster func(context.Context, string, time.Duration) (*rest.Config, error)
 	openAccounts func(context.Context, string) (*identity.Service, func(), error)
+	// capabilityIndex resolves the control-plane capability index the command
+	// verifies an upgrade target against; nil reads the embedded index.
+	capabilityIndex func() install.CapabilityIndex
 }
 
 // newCLI wires the production functions.
 func newCLI() *cli {
 	return &cli{
-		loadConfig:   loadConfig,
-		newClients:   newClients,
-		definitions:  definitions,
-		awaitCluster: awaitCluster,
-		openAccounts: openAccounts,
+		loadConfig:      loadConfig,
+		newClients:      newClients,
+		definitions:     definitions,
+		awaitCluster:    awaitCluster,
+		openAccounts:    openAccounts,
+		capabilityIndex: install.EmbeddedCapabilityIndex,
 	}
+}
+
+// capability is the capability index an upgrade verifies its target against.
+func (c *cli) capability() install.CapabilityIndex {
+	if c.capabilityIndex != nil {
+		return c.capabilityIndex()
+	}
+	return install.EmbeddedCapabilityIndex()
 }
 
 // main runs one command line and returns the process exit code.

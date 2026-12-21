@@ -13,6 +13,12 @@ import (
 	"github.com/tsic404/kosadm/pkg/install"
 )
 
+// SupportedControlPlaneImage pins the control-plane image to the digest the
+// embedded capability index marks supported. An installation seeded through
+// the library path that left the default tag image would report an invalid
+// approval state and refuse a later upgrade (ADM-C-71).
+const SupportedControlPlaneImage = "ghcr.io/tsic404/kos-control-plane@sha256:f5bb6c29ded90c73ec5cb4607f1c53f4853f1c30208ac072ea301686f55b0427"
+
 // InstallerIdentity is the API server user the installation runs as.
 func InstallerIdentity() string {
 	return ServiceAccountUser(install.DefaultNamespace, install.InstallerServiceAccount)
@@ -67,6 +73,7 @@ func InstallerPlan(overrides func(*install.Plan)) install.Plan {
 		Mode:         install.ModeExisting,
 		Owner:        "owner",
 		Applications: []string{Namespace},
+		Image:        SupportedControlPlaneImage,
 	}
 	if overrides != nil {
 		overrides(&plan)

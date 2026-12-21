@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -18,8 +19,13 @@ func (c *cli) runStatus(args []string, out io.Writer) error {
 		"kubeconfig of the cluster to read; empty reads KUBECONFIG and ~/.kube/config")
 	namespace := set.String("namespace", install.DefaultNamespace,
 		"namespace the installation created for itself")
+	output := set.String("output", "",
+		"output format; json writes installation.sharedClassDeleteApprovals")
 	if err := set.Parse(args); err != nil {
 		return exitError{message: err.Error(), code: 2}
+	}
+	if *output != "" && *output != "json" {
+		return exitError{message: fmt.Sprintf("--output %q is not supported; the status command writes text by default or json", *output), code: 2}
 	}
 
 	config, err := c.loadConfig(*kubeconfig)
@@ -40,6 +46,14 @@ func (c *cli) runStatus(args []string, out io.Writer) error {
 	status, err := reader.Read(ctx)
 	if err != nil {
 		return err
+	}
+	if *output == "json" {
+		encoder := json.NewEncoder(out)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(status.StatusDocument()); err != nil {
+			return fmt.Errorf("write status JSON: %w", err)
+		}
+		return nil
 	}
 	printStatus(out, status)
 	return nil

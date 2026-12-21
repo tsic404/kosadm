@@ -78,6 +78,7 @@ func TestPlatformUpgrade__ChecksRenderedDelivery(t *testing.T) {
 		"--kubeconfig", kubeconfig,
 		"--definitions", definitions,
 		"--installed-framework", "1.0",
+		"--image", harness.SupportedControlPlaneImage,
 	}
 
 	// No inputs at all: the upgrade names a release, not the installation's
@@ -199,6 +200,7 @@ func TestPlatformUpgrade__RefusesDatabaseOnAnotherNode(t *testing.T) {
 		"--kubeconfig", writeKubeconfig(t, cluster),
 		"--definitions", harness.CRDDirectory(t),
 		"--installed-framework", "1.0",
+		"--image", harness.SupportedControlPlaneImage,
 	}
 
 	before := snapshotRefusal(t, cluster, database, host, harness.ControlPlaneNode)

@@ -86,6 +86,7 @@ spec:
 // extension upgrade over the same cluster.
 func TestUpgradePreflight__StopsAndRestores(t *testing.T) {
 	cluster := harness.Start(t)
+	cluster.EnsureNamespace(t, api.SystemNamespace)
 	// The maintenance records land in the control-plane database, which is the
 	// trail the node setting's origin is judged from (C-14, C-65).
 	surface := harness.OpenIdentity(t, nil, nil)
@@ -672,6 +673,7 @@ func TestNodeUpgrade__RefusesUndeclaredOrUnusableDatabase(t *testing.T) {
 				"--kubeconfig", kubeconfig,
 				"--definitions", definitions,
 				"--installed-framework", "1.0",
+				"--image", harness.SupportedControlPlaneImage,
 				"--node", nodeName,
 				"--version", targetVersion,
 				"--downtime", downtime,

@@ -38,6 +38,9 @@ func (c *cli) runInstall(args []string, out io.Writer) error {
 		"PEM bundle the control plane verifies the managed cluster with; empty reads it from --kubeconfig")
 	address := set.String("address", "",
 		"address the control plane answers on its own host (external form); empty selects the default")
+	if err := validateApprovalFlagShape(set, args); err != nil {
+		return err
+	}
 	if err := set.Parse(args); err != nil {
 		return exitError{message: err.Error(), code: 2}
 	}
@@ -76,11 +79,6 @@ func (c *cli) runInstall(args []string, out io.Writer) error {
 		BackupImage:    flags.backupImage,
 		BackupRoot:     flags.backupRoot,
 	}
-	accounts, closeAccounts, err := c.openAccounts(ctx, flags.identityDatabase)
-	if err != nil {
-		return err
-	}
-	defer closeAccounts()
 	// The database is mounted into the cluster that runs the control plane: the
 	// managed cluster for every form but the external one, where the workload
 	// lives in the control-plane cluster. The pin has to name a node of that
@@ -103,26 +101,42 @@ func (c *cli) runInstall(args []string, out io.Writer) error {
 			return fmt.Errorf("build the control-plane cluster clients: %w", err)
 		}
 	}
-	workloadCluster := managedClients.kube
+	workloadKube := managedClients.kube
+	workloadDynamic := managedClients.dynamic
 	if controlPlane != nil {
-		workloadCluster = controlPlane.Kube
+		workloadKube = controlPlane.Kube
+		workloadDynamic = controlPlane.Dynamic
 	}
+	normalized, err := plan.Normalize()
+	if err != nil {
+		return exitError{message: err.Error(), code: 2}
+	}
+	normalized, _, err = install.PreflightSharedClassDeleteApprovals(ctx, workloadKube, workloadDynamic, normalized,
+		flags.approvals.set, flags.approvals.path, false, c.capability())
+	if err != nil {
+		return err
+	}
+	accounts, closeAccounts, err := c.openAccounts(ctx, flags.identityDatabase)
+	if err != nil {
+		return err
+	}
+	defer closeAccounts()
 	// The delivery is judged before any cluster object is written, and it names
 	// the node whose filesystem holds the file: the one the operator named, or
 	// the node this host is. A link the workload cannot mount, or a host no
 	// single node represents, stops the run while the cluster is untouched.
-	node, err := databaseNode(ctx, workloadCluster, flags.controlPlaneNode)
+	node, err := databaseNode(ctx, workloadKube, flags.controlPlaneNode)
 	if err != nil {
 		return err
 	}
-	plan, err = deliverDatabase(plan, flags.identityDatabase, node)
+	plan, err = deliverDatabase(normalized, flags.identityDatabase, node)
 	if err != nil {
 		return err
 	}
-	if err := requireNode(ctx, workloadCluster, node); err != nil {
+	if err := requireNode(ctx, workloadKube, node); err != nil {
 		return err
 	}
-	normalized, err := plan.Normalize()
+	normalized, err = plan.Normalize()
 	if err != nil {
 		return exitError{message: err.Error(), code: 2}
 	}
@@ -165,6 +179,9 @@ func (c *cli) runBootstrap(args []string, out io.Writer) error {
 		"command that brings the declared nodes up and writes --kubeconfig (required); KOS_NODES carries the count")
 	nodeTimeout := set.Duration("node-timeout", install.DefaultNodeTimeout,
 		"how long the installation waits for the declared nodes to join")
+	if err := validateApprovalFlagShape(set, args); err != nil {
+		return err
+	}
 	if err := set.Parse(args); err != nil {
 		return exitError{message: err.Error(), code: 2}
 	}
@@ -198,6 +215,25 @@ func (c *cli) runBootstrap(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	normalized, err := (install.Plan{
+		Mode:           install.ModeBootstrap,
+		Namespace:      flags.namespace,
+		Owner:          flags.owner,
+		Nodes:          *nodes,
+		Applications:   flags.applications,
+		Image:          flags.image,
+		NodeAgentImage: flags.nodeAgentImage,
+		BackupImage:    flags.backupImage,
+		BackupRoot:     flags.backupRoot,
+	}).Normalize()
+	if err != nil {
+		return exitError{message: err.Error(), code: 2}
+	}
+	normalized, _, err = install.PreflightSharedClassDeleteApprovals(ctx, clusterClients.kube, clusterClients.dynamic, normalized,
+		flags.approvals.set, flags.approvals.path, false, c.capability())
+	if err != nil {
+		return err
+	}
 	accounts, closeAccounts, err := c.openAccounts(ctx, flags.identityDatabase)
 	if err != nil {
 		return err
@@ -212,17 +248,7 @@ func (c *cli) runBootstrap(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	plan, err := deliverDatabase(install.Plan{
-		Mode:           install.ModeBootstrap,
-		Namespace:      flags.namespace,
-		Owner:          flags.owner,
-		Nodes:          *nodes,
-		Applications:   flags.applications,
-		Image:          flags.image,
-		NodeAgentImage: flags.nodeAgentImage,
-		BackupImage:    flags.backupImage,
-		BackupRoot:     flags.backupRoot,
-	}, flags.identityDatabase, node)
+	plan, err := deliverDatabase(normalized, flags.identityDatabase, node)
 	if err != nil {
 		return err
 	}

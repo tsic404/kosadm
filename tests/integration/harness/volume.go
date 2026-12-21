@@ -58,8 +58,9 @@ func (c *Cluster) StorageClass(t *testing.T, name, provisioner string, allowExpa
 	}
 }
 
-// CreateClaim creates one bound claim for a volume, through the write row the
-// volume reconciler owns (C-04, C-38).
+// CreateClaim creates one claim for a volume, through the write row the volume
+// reconciler owns (C-04, C-38), and records its Bound phase: the admission check
+// that stops a volume on an unbound claim reads it (KOSD-C-122).
 func (c *Cluster) CreateClaim(t *testing.T, namespace, name, storageClass string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
@@ -81,8 +82,14 @@ func (c *Cluster) CreateClaim(t *testing.T, namespace, name, storageClass string
 			"resources":        map[string]any{"requests": map[string]any{"storage": "1Gi"}},
 		},
 	}}
-	if _, err := c.Writer().CreateClaim(ctx, write.SubjectVolumeReconciler, write.Session{}, write.ClaimBound, claim); err != nil {
+	createdClaim, err := c.Writer().CreateClaim(ctx, write.SubjectVolumeReconciler, write.Session{}, write.ClaimBound, claim)
+	if err != nil {
 		t.Fatalf("create claim %s/%s: %v", namespace, name, err)
+	}
+	createdClaim.Object["status"] = map[string]any{"phase": "Bound"}
+	resource := c.Direct(t, "", "v1", "PersistentVolumeClaim", namespace)
+	if _, err := resource.UpdateStatus(ctx, createdClaim, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("bind claim %s/%s: %v", namespace, name, err)
 	}
 }
 

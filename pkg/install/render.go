@@ -284,6 +284,9 @@ func readGrantControllerDeployment(plan Plan, labels map[string]any) *unstructur
 		"metadata": map[string]any{"labels": labels},
 		"spec": map[string]any{
 			"replicas": int64(1),
+			// A replacement stops the old authorize-reads workload before the
+			// new one starts (KOSD-C-111, KOSD-C-127).
+			"strategy": map[string]any{"type": "Recreate"},
 			"selector": map[string]any{"matchLabels": selector},
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": selector},
@@ -917,6 +920,9 @@ func installerArguments(plan Plan) []any {
 		"--executor-namespace", plan.Namespace}
 	for _, application := range plan.Applications {
 		args = append(args, "--application", application)
+	}
+	if plan.ApprovalArgument != "" {
+		args = append(args, "-shared-class-delete-approvals="+plan.ApprovalArgument)
 	}
 	return args
 }
