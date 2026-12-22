@@ -22,6 +22,9 @@ import (
 	"github.com/tsic404/kosd/pkg/adoption"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
+	"github.com/tsic404/kosd/pkg/write"
+
+	"github.com/tsic404/kosadm/pkg/previewkeys"
 )
 
 // Leftover categories of the uninstall manifest (C-54). Every uninstall reports
@@ -377,6 +380,14 @@ func (u *Uninstaller) stopControlPlane(ctx context.Context) error {
 			return fmt.Errorf("stop %s %s: %w", object.resource.Resource, object.name, err)
 		}
 	}
+	// The preview key ring is only removed when this installation owns it: a
+	// same-name Secret someone else wrote stays untouched (ADM-C-54,
+	// KOSD-C-140).
+	if err := deleteOwnedObject(ctx, workload.Dynamic,
+		schema.GroupVersionResource{Version: "v1", Resource: "secrets"},
+		u.config.Namespace, previewkeys.SecretName); err != nil {
+		return fmt.Errorf("stop secret %s: %w", previewkeys.SecretName, err)
+	}
 	if err := u.waitDeploymentGone(ctx); err != nil {
 		return err
 	}
@@ -406,6 +417,17 @@ func (u *Uninstaller) stopControlPlane(ctx context.Context) error {
 		if err := deleteObject(ctx, workload.Dynamic, serviceAccountResource, u.config.Namespace, ControlPlaneServiceAccount); err != nil {
 			return fmt.Errorf("stop control-plane serviceaccount %s: %w", ControlPlaneServiceAccount, err)
 		}
+		// RenderControlPlane writes the control-plane identity's Role and
+		// RoleBinding into the control-plane cluster; remove the ones this
+		// installation owns, leaving an unowned namesake alone (ADM-C-54).
+		for _, resource := range []schema.GroupVersionResource{
+			{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"},
+			{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
+		} {
+			if err := deleteOwnedObject(ctx, workload.Dynamic, resource, u.config.Namespace, ControlPlaneName); err != nil {
+				return fmt.Errorf("stop control-plane %s %s: %w", resource.Resource, ControlPlaneName, err)
+			}
+		}
 	}
 	return nil
 }
@@ -413,6 +435,42 @@ func (u *Uninstaller) stopControlPlane(ctx context.Context) error {
 // serviceAccountResource is the resource every identity the installation
 // delivers is written through.
 var serviceAccountResource = schema.GroupVersionResource{Version: "v1", Resource: "serviceaccounts"}
+
+// deleteOwnedObject removes one installation object only when it carries the
+// installation's managed-by marker, and conditions the delete on the UID and
+// resourceVersion it read, so a same-name object rebuilt or relabelled
+// between the read and the delete is never removed. A missing object is not a
+// failure; an object the installation did not label is left as it is.
+func deleteOwnedObject(ctx context.Context, client dynamic.Interface, resource schema.GroupVersionResource, namespace, name string) error {
+	var writable dynamic.ResourceInterface = client.Resource(resource)
+	if namespace != "" {
+		writable = client.Resource(resource).Namespace(namespace)
+	}
+	current, err := writable.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if current.GetLabels()[markers.ManagedBy] != write.ManagedByValue {
+		return nil
+	}
+	preconditions := metav1.Preconditions{}
+	if uid := current.GetUID(); uid != "" {
+		value := uid
+		preconditions.UID = &value
+	}
+	if resourceVersion := current.GetResourceVersion(); resourceVersion != "" {
+		value := resourceVersion
+		preconditions.ResourceVersion = &value
+	}
+	err = writable.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &preconditions})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
 
 // deleteObject removes one installation object; an object that is already gone
 // is not a failure.

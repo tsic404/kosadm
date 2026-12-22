@@ -26,6 +26,8 @@ type cli struct {
 	// capabilityIndex resolves the control-plane capability index the command
 	// verifies an upgrade target against; nil reads the embedded index.
 	capabilityIndex func() install.CapabilityIndex
+	// now supplies the clock of the key-ring commands; nil reads the wall clock.
+	now func() time.Time
 }
 
 // newCLI wires the production functions.
@@ -37,7 +39,16 @@ func newCLI() *cli {
 		awaitCluster:    awaitCluster,
 		openAccounts:    openAccounts,
 		capabilityIndex: install.EmbeddedCapabilityIndex,
+		now:             time.Now,
 	}
+}
+
+// clock is the command's clock, defaulting to the wall clock.
+func (c *cli) clock() func() time.Time {
+	if c.now != nil {
+		return c.now
+	}
+	return time.Now
 }
 
 // capability is the capability index an upgrade verifies its target against.

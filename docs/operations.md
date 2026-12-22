@@ -66,6 +66,26 @@ kosadm uninstall [--namespace <名称>] [--mode existing-cluster|bootstrap|exter
 `uninstall` 默认保留数据并输出六类遗留清单，同时移除控制面与节点代理及其身份与权限；
 数据删除只能走卷路径（KOSD-C-04），命令不提供一键清空。
 
+## 实例预览密钥
+
+```bash
+kosadm instance-preview-keys rotate <当前 active 密钥 ID> [--namespace <名称>]
+kosadm instance-preview-keys retire <旧密钥 ID> [--namespace <名称>]
+```
+
+`install` 在控制面命名空间置备专用 Secret `kosd-instance-preview-keys`（`keyring.json`），
+重跑、重启与升级保留同一安装的既有密钥环；`uninstall` 移除它。`rotate` 用 Secret UID 与版本
+做条件更新，原子新增密钥、切换 `active`、把旧 ID 放入 `retiring` 并在读回后记录两处
+最早退休时间（不早于读回时刻加 5 分钟及 4 秒时钟余量）；切换已落库但退休时间未补记时，
+按原旧 ID 重送只补记并读回，不生成第二个密钥。`retire` 在到达最早退休时间后按当前版本
+移除旧 ID；未到时间、为 `null` 或仍为 `active` 时拒绝，已删除的同一 ID 重送不改变环。
+两条命令只输出密钥 ID、Secret UID/版本与时间，不输出密钥材料（KOSD-C-140）。
+
+`retire` 的前置条件（KOSD-C-140）：先确认安装方与处理签发或确认的当前 `kosd` 进程的
+UTC 时钟误差都不超过 1 秒，再执行退休；轮换期间若替换过进程，旧、新进程均须满足此约束。
+无法确认这一前提时不得退休，命令本身无法检查部署时钟，操作者的本机时钟也不能替代这项
+核对。
+
 ## 救援
 
 ```bash

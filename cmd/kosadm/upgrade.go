@@ -676,6 +676,7 @@ func frameworkInstaller(ctx context.Context, clients clients, flags platformFlag
 		return nil, err
 	}
 	return &extension.Installer{
+		Namespace:  flags.namespace,
 		Dynamic:    clients.dynamic,
 		Resources:  resources,
 		Artifacts:  artifacts,
@@ -801,6 +802,18 @@ func (c *cli) runUpgradeExtension(args []string, out io.Writer) error {
 	if len(flags.targets) == 0 {
 		return exitError{message: "--target is required: name the component and the package it moves to", code: 2}
 	}
+	// The extension form carries only a namespace from the installation plan;
+	// its normalization keeps the empty value and validation aligned with the
+	// platform form before any record or component is read or written.
+	plan, err := (install.Plan{
+		Mode:      install.ModeExisting,
+		Namespace: flags.namespace,
+		Owner:     "installer",
+	}).Normalize()
+	if err != nil {
+		return exitError{message: err.Error(), code: 2}
+	}
+	flags.namespace = plan.Namespace
 
 	ctx, stop := signalContext()
 	defer stop()
@@ -828,10 +841,15 @@ func (c *cli) runUpgradeExtension(args []string, out io.Writer) error {
 	}
 
 	installer := &extension.Installer{
+		Namespace: flags.namespace,
 		Dynamic:   clients.dynamic,
 		Resources: resources,
 		Artifacts: artifacts,
-		Status:    &write.Writer{Dynamic: clients.dynamic, Resources: resources},
+		Status: &write.Writer{
+			Dynamic:   clients.dynamic,
+			Resources: resources,
+			Scope:     write.Scope{SystemNamespace: flags.namespace},
+		},
 	}
 	preflight, err := installer.UpgradePreflight(ctx, targets)
 	if err != nil {
@@ -849,7 +867,7 @@ func (c *cli) runUpgradeExtension(args []string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("apply the extension upgrade: %w", err)
 	}
-	if err := install.GrantExtensionReads(ctx, clients.dynamic, clients.extended, artifacts, install.DefaultNamespace, 0); err != nil {
+	if err := install.GrantExtensionReads(ctx, clients.dynamic, clients.extended, artifacts, flags.namespace, 0); err != nil {
 		return fmt.Errorf("refresh the control-plane extension reads: %w", err)
 	}
 	for _, target := range targets {
@@ -866,6 +884,7 @@ func (c *cli) runUpgradeExtension(args []string, out io.Writer) error {
 // extensionFlags are the flags the extension upgrade names.
 type extensionFlags struct {
 	kubeconfig string
+	namespace  string
 	packages   assignments
 	targets    assignments
 }
@@ -876,6 +895,8 @@ func (f *extensionFlags) register(set *flag.FlagSet) {
 	f.targets = assignments{}
 	set.StringVar(&f.kubeconfig, "kubeconfig", "",
 		"kubeconfig of the cluster the upgrade reconciles; empty reads KUBECONFIG and ~/.kube/config")
+	set.StringVar(&f.namespace, "namespace", install.DefaultNamespace,
+		"namespace the installation created for itself")
 	set.Var(f.packages, "package",
 		"a package reference and the local artifact it resolves to, as <reference>=<file>; repeatable")
 	set.Var(f.targets, "target",

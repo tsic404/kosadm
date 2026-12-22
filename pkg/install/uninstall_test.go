@@ -23,6 +23,8 @@ import (
 	"github.com/tsic404/kosd/pkg/adoption"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
+
+	"github.com/tsic404/kosadm/pkg/previewkeys"
 )
 
 var (
@@ -187,6 +189,17 @@ func TestUninstallKeepsCollectedEntriesWhenThePruneReadFails(t *testing.T) {
 // managed cluster; and the control-plane identity Render writes into the
 // managed cluster goes too.
 func TestUninstallRemovesEveryIdentityOfTheExternalForm(t *testing.T) {
+	ownedRole := func(resource string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       map[string]string{"roles": "Role", "rolebindings": "RoleBinding"}[resource],
+			"metadata": map[string]any{
+				"name":      ControlPlaneName,
+				"namespace": DefaultNamespace,
+				"labels":    map[string]any{markers.ManagedBy: "kosd"},
+			},
+		}}
+	}
 	managed := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), workloadGVRs,
 		namespacedObject("v1", "ServiceAccount", ControlPlaneServiceAccount),
 		namespacedObject("v1", "ServiceAccount", NodeAgentName),
@@ -197,6 +210,9 @@ func TestUninstallRemovesEveryIdentityOfTheExternalForm(t *testing.T) {
 		namespacedObject("apps/v1", "Deployment", ControlPlaneName),
 		namespacedObject("v1", "Service", ControlPlaneName),
 		namespacedObject("v1", "Secret", ManagedCredentialSecret),
+		previewSecretFixture(DefaultNamespace, "ring", true),
+		ownedRole("roles"),
+		ownedRole("rolebindings"),
 	)
 	uninstaller := newUninstallerUnderTest(t, UninstallConfig{
 		Mode:       ModeExternal,
@@ -234,12 +250,112 @@ func TestUninstallRemovesEveryIdentityOfTheExternalForm(t *testing.T) {
 		{deploymentGVR, ControlPlaneName},
 		{serviceGVR, ControlPlaneName},
 		{secretGVR, ManagedCredentialSecret},
+		{secretGVR, previewkeys.SecretName},
+		{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}, ControlPlaneName},
+		{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}, ControlPlaneName},
 	}
 	for _, object := range controlPlaneObjects {
 		_, err := controlPlane.Resource(object.resource).Namespace(DefaultNamespace).Get(ctx, object.name, metav1.GetOptions{})
 		if !apierrors.IsNotFound(err) {
 			t.Fatalf("the control-plane cluster still holds %s %s: %v", object.resource.Resource, object.name, err)
 		}
+	}
+}
+
+// TestUninstallExternalKeepsUnownedPreviewKeyObjects pins ADM-C-54 on the
+// external form's control-plane cluster: the preview ring and the Role and
+// RoleBinding rendered for it are removed only when the installation owns them.
+func TestUninstallExternalKeepsUnownedPreviewKeyObjects(t *testing.T) {
+	unownedRole := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "Role",
+		"metadata":   map[string]any{"name": ControlPlaneName, "namespace": DefaultNamespace},
+	}}
+	managed := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), workloadGVRs)
+	controlPlane := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), workloadGVRs,
+		previewSecretFixture(DefaultNamespace, "someone-else", false),
+		unownedRole,
+	)
+	uninstaller := newUninstallerUnderTest(t, UninstallConfig{
+		Mode:       ModeExternal,
+		RetainData: true,
+		Dynamic:    managed,
+		ControlPlaneCluster: &Cluster{
+			Dynamic:       controlPlane,
+			Kube:          kubernetesfake.NewSimpleClientset(),
+			APIExtensions: apiextensionsfake.NewSimpleClientset(),
+		},
+	})
+	if err := uninstaller.stopControlPlane(context.Background()); err != nil {
+		t.Fatalf("stop the control plane: %v", err)
+	}
+	assertSecretUntouched(t, controlPlane, DefaultNamespace, "someone-else")
+	if _, err := controlPlane.Resource(schema.GroupVersionResource{
+		Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles",
+	}).Namespace(DefaultNamespace).Get(context.Background(), ControlPlaneName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("the unowned control-plane Role was deleted: %v", err)
+	}
+}
+
+// TestUninstall__conditionsThePreviewKeyRingDeleteOnTheReadObject pins the
+// race window between the ownership read and the delete: a same-name Secret
+// recreated or relabelled after the read must survive, because the delete
+// carries the read UID and resourceVersion as preconditions.
+func TestUninstall__conditionsThePreviewKeyRingDeleteOnTheReadObject(t *testing.T) {
+	cases := []struct {
+		name            string
+		uid             string
+		resourceVersion string
+	}{
+		{"recreated object", "uid-2", "8"},
+		{"relabelled object", "uid-1", "9"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			owned := previewSecretFixture(DefaultNamespace, "ring", true)
+			metadata := owned.Object["metadata"].(map[string]any)
+			metadata["uid"] = "uid-1"
+			metadata["resourceVersion"] = "7"
+			managed := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), workloadGVRs, owned)
+			replacement := previewSecretFixture(DefaultNamespace, "replacement", false)
+			replacementMetadata := replacement.Object["metadata"].(map[string]any)
+			replacementMetadata["uid"] = tc.uid
+			replacementMetadata["resourceVersion"] = tc.resourceVersion
+			var observed *metav1.Preconditions
+			managed.PrependReactor("delete", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				deleteAction := action.(k8stesting.DeleteAction)
+				if deleteAction.GetName() != previewkeys.SecretName {
+					return false, nil, nil
+				}
+				if options := deleteAction.GetDeleteOptions(); options.Preconditions != nil {
+					observed = options.Preconditions.DeepCopy()
+				}
+				if observed == nil || observed.UID == nil || *observed.UID != "uid-1" ||
+					observed.ResourceVersion == nil || *observed.ResourceVersion != "7" {
+					// Without the read preconditions the delete is only a name:
+					// let it remove whatever same-name object is there now.
+					if err := managed.Tracker().Update(secretGVR, replacement, DefaultNamespace); err != nil {
+						return true, nil, err
+					}
+					return false, nil, nil
+				}
+				if err := managed.Tracker().Update(secretGVR, replacement, DefaultNamespace); err != nil {
+					return true, nil, err
+				}
+				return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, previewkeys.SecretName,
+					errors.New("precondition failed: the Secret changed after the ownership read"))
+			})
+			uninstaller := newUninstallerUnderTest(t, UninstallConfig{RetainData: true, Dynamic: managed})
+			err := uninstaller.stopControlPlane(context.Background())
+			if !apierrors.IsConflict(err) {
+				t.Fatalf("stop the control plane error = %v, want Conflict", err)
+			}
+			if observed == nil || observed.UID == nil || *observed.UID != "uid-1" ||
+				observed.ResourceVersion == nil || *observed.ResourceVersion != "7" {
+				t.Fatalf("delete preconditions = %+v, want UID uid-1 and resourceVersion 7", observed)
+			}
+			assertSecretUntouched(t, managed, DefaultNamespace, "replacement")
+		})
 	}
 }
 

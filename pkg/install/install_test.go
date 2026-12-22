@@ -269,21 +269,13 @@ func TestRenderKeepsTheSingleReplicaPromise(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
-	var deployment *unstructured.Unstructured
 	for _, document := range documents {
-		if document.GVR.Resource == "deployments" {
-			deployment = document.Object
-		}
 		if document.GVR.Resource == "poddisruptionbudgets" {
 			t.Fatalf("the render carries a disruption budget, which would promise availability")
 		}
 	}
-	if deployment == nil {
-		t.Fatal("the render carries no control-plane deployment")
-	}
-	replicas, found, err := unstructured.NestedInt64(deployment.Object, "spec", "replicas")
-	if err != nil || !found || replicas != 1 {
-		t.Fatalf("replicas = %d (found %v, err %v), want one", replicas, found, err)
+	if replicas := deploymentReplicas(t, controlPlaneDeploymentIn(t, documents)); replicas != 1 {
+		t.Fatalf("replicas = %d, want one", replicas)
 	}
 	single := Plan{Mode: ModeBootstrap, Owner: "owner", Nodes: 1}.Commitment()
 	if single.Replicas != 1 || single.AutomaticMigration {
@@ -299,6 +291,146 @@ func TestRenderKeepsTheSingleReplicaPromise(t *testing.T) {
 	existing := Plan{Mode: ModeExisting, Owner: "owner"}.Commitment()
 	if strings.Contains(existing.Notice, "单节点") || !strings.Contains(existing.Notice, "不承诺高可用") {
 		t.Fatalf("notice = %q, want no node-count claim for an existing cluster", existing.Notice)
+	}
+}
+
+// replicaPlanCase is one installation plan whose control-plane replica count
+// must stay one. Existing-cluster and external plans cannot declare cluster
+// node counts; the install and upgrade cases exercise those topologies with
+// actual node fixtures.
+type replicaPlanCase struct {
+	name     string
+	plan     Plan
+	external bool
+}
+
+func existingReplicaPlan() Plan {
+	return Plan{Mode: ModeExisting, Namespace: "kos-system", Owner: "admin", Applications: []string{"shop"}}
+}
+
+func bootstrapReplicaPlan(nodes int) Plan {
+	return Plan{Mode: ModeBootstrap, Namespace: "kos-system", Owner: "admin", Nodes: nodes, Applications: []string{"shop"}}
+}
+
+func externalReplicaPlan() Plan {
+	return Plan{
+		Mode: ModeExternal, Namespace: "kos-system", Owner: "admin", Applications: []string{"shop"},
+		Managed: ManagedEndpoint{
+			Server:    "https://managed.example.test:6443",
+			Authority: []byte("managed-authority"),
+		},
+	}
+}
+
+// controlPlaneReplicaPlans lists the four plans an operator can express: the
+// existing-cluster form, bootstrap at one and at multiple nodes, and the
+// external-control-plane form.
+func controlPlaneReplicaPlans() []replicaPlanCase {
+	return []replicaPlanCase{
+		{name: "existing cluster", plan: existingReplicaPlan()},
+		{name: "bootstrap, single node", plan: bootstrapReplicaPlan(1)},
+		{name: "bootstrap, multi node", plan: bootstrapReplicaPlan(3)},
+		{name: "external control plane", plan: externalReplicaPlan(), external: true},
+	}
+}
+
+// replicaTopologyCase is one ADM-TC-93 precondition with the node counts of
+// the clusters that run the installation and the upgrade. Install and upgrade
+// cases register real Node objects in the clients they pass in and read the
+// node list back from those clients.
+type replicaTopologyCase struct {
+	name         string
+	plan         Plan
+	external     bool
+	carrierNodes int
+	managedNodes int
+}
+
+// controlPlaneReplicaTopologies lists the eight topology preconditions:
+// existing-cluster and bootstrap forms at one and at multiple nodes, and the
+// external form's four carrier-by-managed node-count combinations.
+func controlPlaneReplicaTopologies() []replicaTopologyCase {
+	return []replicaTopologyCase{
+		{name: "existing cluster, single node", plan: existingReplicaPlan(), managedNodes: 1},
+		{name: "existing cluster, multi node", plan: existingReplicaPlan(), managedNodes: 3},
+		{name: "bootstrap, single node", plan: bootstrapReplicaPlan(1), managedNodes: 1},
+		{name: "bootstrap, multi node", plan: bootstrapReplicaPlan(3), managedNodes: 3},
+		{name: "external control plane, carrier 1 managed 1", plan: externalReplicaPlan(), external: true, carrierNodes: 1, managedNodes: 1},
+		{name: "external control plane, carrier 1 managed 3", plan: externalReplicaPlan(), external: true, carrierNodes: 1, managedNodes: 3},
+		{name: "external control plane, carrier 3 managed 1", plan: externalReplicaPlan(), external: true, carrierNodes: 3, managedNodes: 1},
+		{name: "external control plane, carrier 3 managed 3", plan: externalReplicaPlan(), external: true, carrierNodes: 3, managedNodes: 3},
+	}
+}
+
+// controlPlaneDeploymentIn returns the one rendered control-plane Deployment.
+func controlPlaneDeploymentIn(t *testing.T, documents []Document) *unstructured.Unstructured {
+	t.Helper()
+	var found *unstructured.Unstructured
+	for _, document := range documents {
+		if document.GVR.Resource != "deployments" || document.Object.GetName() != ControlPlaneName {
+			continue
+		}
+		if found != nil {
+			t.Fatalf("rendered more than one control-plane Deployment")
+		}
+		found = document.Object
+	}
+	if found == nil {
+		t.Fatal("rendered no control-plane Deployment")
+	}
+	return found
+}
+
+// deploymentReplicas reads the desired replica count of one Deployment.
+func deploymentReplicas(t *testing.T, deployment *unstructured.Unstructured) int64 {
+	t.Helper()
+	replicas, found, err := unstructured.NestedInt64(deployment.Object, "spec", "replicas")
+	if err != nil || !found {
+		t.Fatalf("deployment %s replicas: found=%v err=%v", deployment.GetName(), found, err)
+	}
+	return replicas
+}
+
+// TestRender__fixesOneControlPlaneReplicaForEveryInstallPlan pins ADM-C-54's
+// fixed replica count and ADM-TC-93's T at the plan and render layers: every
+// plan an operator can express reports one replica, the rendered control-plane
+// Deployment asks for one, and the external form renders no control-plane
+// workload into the managed cluster.
+func TestRender__fixesOneControlPlaneReplicaForEveryInstallPlan(t *testing.T) {
+	for _, testCase := range controlPlaneReplicaPlans() {
+		t.Run(testCase.name, func(t *testing.T) {
+			plan, err := testCase.plan.Normalize()
+			if err != nil {
+				t.Fatalf("normalize: %v", err)
+			}
+			if got := plan.Commitment().Replicas; got != 1 {
+				t.Fatalf("plan commitment replicas = %d, want 1", got)
+			}
+			if testCase.external {
+				managed, err := Render(plan)
+				if err != nil {
+					t.Fatalf("render managed cluster: %v", err)
+				}
+				if deployments := documentsOfKind(managed, "Deployment"); len(deployments) != 0 {
+					t.Fatalf("managed cluster renders %d control-plane Deployments, want 0", len(deployments))
+				}
+				carrier, err := RenderControlPlane(plan)
+				if err != nil {
+					t.Fatalf("render control-plane cluster: %v", err)
+				}
+				if got := deploymentReplicas(t, controlPlaneDeploymentIn(t, carrier)); got != 1 {
+					t.Fatalf("rendered control-plane replicas = %d, want 1", got)
+				}
+				return
+			}
+			documents, err := Render(plan)
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if got := deploymentReplicas(t, controlPlaneDeploymentIn(t, documents)); got != 1 {
+				t.Fatalf("rendered control-plane replicas = %d, want 1", got)
+			}
+		})
 	}
 }
 

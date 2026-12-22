@@ -16,6 +16,10 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"github.com/tsic404/kosd/pkg/extension"
+	"github.com/tsic404/kosd/pkg/markers"
+	"github.com/tsic404/kosd/pkg/write"
+
+	"github.com/tsic404/kosadm/pkg/previewkeys"
 )
 
 // Defaults that bound one upgrade run.
@@ -156,10 +160,24 @@ func Upgrade(ctx context.Context, config UpgradeConfig) (UpgradeResult, error) {
 	if err != nil {
 		return result, err
 	}
+	if config.ControlPlaneCluster == nil {
+		if err := ensurePreviewKeys(ctx, config.Dynamic, plan.Namespace, clusterManaged, &result); err != nil {
+			return result, err
+		}
+		if err := ensureControlPlaneRecords(ctx, config.Dynamic, plan.Namespace, clusterManaged, &result); err != nil {
+			return result, err
+		}
+	}
 	if err := applyDocuments(ctx, clusterManaged, config.Dynamic, documents, &result); err != nil {
 		return result, err
 	}
 	if config.ControlPlaneCluster != nil {
+		if err := ensurePreviewKeys(ctx, config.ControlPlaneCluster.Dynamic, plan.Namespace, clusterControlPlane, &result); err != nil {
+			return result, err
+		}
+		if err := ensureControlPlaneRecords(ctx, config.ControlPlaneCluster.Dynamic, plan.Namespace, clusterControlPlane, &result); err != nil {
+			return result, err
+		}
 		controlPlane, err := RenderControlPlane(plan)
 		if err != nil {
 			return result, err
@@ -177,6 +195,35 @@ func Upgrade(ctx context.Context, config UpgradeConfig) (UpgradeResult, error) {
 		return result, fmt.Errorf("grant the control-plane extension reads: %w", err)
 	}
 	return result, nil
+}
+
+// ensurePreviewKeys provisions the instance preview key ring when the release
+// is the first to require it, and leaves an existing ring untouched so an
+// upgrade keeps the keys the running replicas already verify with
+// (KOSD-C-140).
+func ensurePreviewKeys(ctx context.Context, client dynamic.Interface, namespace, cluster string, result *UpgradeResult) error {
+	created, err := previewkeys.Ensure(ctx, client, namespace,
+		map[string]string{markers.ManagedBy: write.ManagedByValue})
+	if err != nil {
+		return fmt.Errorf("provision the preview key ring: %w", err)
+	}
+	if created {
+		result.Objects = append(result.Objects, cluster+"/secrets/"+previewkeys.SecretName)
+	}
+	return nil
+}
+
+// ensureControlPlaneRecords provisions the credential record Secrets the
+// narrowed control-plane Role updates by name, so a missing record never needs
+// a Secret create grant (KOSD-C-140, KOSD-C-14, KOSD-C-114).
+func ensureControlPlaneRecords(ctx context.Context, client dynamic.Interface, namespace, cluster string, result *UpgradeResult) error {
+	if err := ensureControlPlaneRecordSecrets(ctx, client, namespace,
+		map[string]string{markers.ManagedBy: write.ManagedByValue}, func(name string) {
+			result.Objects = append(result.Objects, cluster+"/secrets/"+name)
+		}); err != nil {
+		return fmt.Errorf("provision the control-plane credential records: %w", err)
+	}
+	return nil
 }
 
 // normalize fills the defaults and refuses a configuration the upgrade cannot
@@ -368,6 +415,12 @@ func applyDocument(ctx context.Context, client dynamic.Interface, document Docum
 		return nil
 	case err != nil:
 		return fmt.Errorf("read %s %s: %w", document.GVR.Resource, document.Object.GetName(), err)
+	}
+	if (document.GVR.Resource == "roles" || document.GVR.Resource == "rolebindings") &&
+		served.GetLabels()[markers.ManagedBy] != write.ManagedByValue {
+		return fmt.Errorf("%w: %s %s/%s does not carry %q=%q", ErrRBACObjectUnowned,
+			document.GVR.Resource, document.Object.GetNamespace(), document.Object.GetName(),
+			markers.ManagedBy, write.ManagedByValue)
 	}
 	updated := document.Object.DeepCopy()
 	updated.SetResourceVersion(served.GetResourceVersion())

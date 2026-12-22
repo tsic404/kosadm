@@ -3,6 +3,7 @@ package install
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -30,6 +31,12 @@ const (
 	readGroupsConfigMap = "kos-extension-read-groups"
 	readGroupsKey       = "groups"
 )
+
+// ErrRBACObjectUnowned reports an existing Role or RoleBinding with the name
+// the installation renders that carries no installation ownership marker. The
+// installation leaves the object untouched and refuses to report the step
+// complete.
+var ErrRBACObjectUnowned = errors.New("install: the existing RBAC object is not managed by this installation")
 
 // staticGroups are the API groups the rendered control-plane role always
 // covers. Anything else in its rules is an extension group the installation
@@ -340,6 +347,40 @@ func applyClusterRoleRules(ctx context.Context, client dynamic.Interface, docume
 		return fmt.Errorf("replace cluster role %s rules: %w", document.Object.GetName(), err)
 	}
 	return nil
+}
+
+// applyRoleRules writes one installation-owned namespaced Role: it creates a
+// missing one and replaces the rules of a labelled one, so an older
+// installation that gets a re-run or an upgrade gets the release's narrowed
+// secret grants instead of keeping a role the release no longer ships. A role
+// the installation did not label belongs to whoever wrote it: it is left alone
+// and reported as a conflict instead of silently accepted. It reports whether
+// it created the Role.
+func applyRoleRules(ctx context.Context, client dynamic.Interface, document Document) (bool, error) {
+	var writable dynamic.ResourceInterface = client.Resource(document.GVR)
+	if namespace := document.Object.GetNamespace(); namespace != "" {
+		writable = client.Resource(document.GVR).Namespace(namespace)
+	}
+	current, err := writable.Get(ctx, document.Object.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		if _, err := writable.Create(ctx, document.Object, metav1.CreateOptions{FieldManager: InstallerServiceAccount}); err != nil {
+			return false, fmt.Errorf("create role %s %s: %w", document.Object.GetNamespace(), document.Object.GetName(), err)
+		}
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read role %s %s: %w", document.Object.GetNamespace(), document.Object.GetName(), err)
+	}
+	if current.GetLabels()[markers.ManagedBy] != write.ManagedByValue {
+		return false, fmt.Errorf("%w: role %s/%s does not carry %q=%q", ErrRBACObjectUnowned,
+			document.Object.GetNamespace(), document.Object.GetName(), markers.ManagedBy, write.ManagedByValue)
+	}
+	updated := current.DeepCopy()
+	updated.Object["rules"] = document.Object.Object["rules"]
+	if _, err := writable.Update(ctx, updated, metav1.UpdateOptions{FieldManager: InstallerServiceAccount}); err != nil {
+		return false, fmt.Errorf("replace role %s %s rules: %w", document.Object.GetNamespace(), document.Object.GetName(), err)
+	}
+	return false, nil
 }
 
 // normalizeGroups sorts and deduplicates an API group list, leaving out the

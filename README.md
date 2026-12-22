@@ -67,6 +67,7 @@ go build -o kosadm ./cmd/kosadm
 | `kosadm upgrade platform` | 替换对象定义与控制面；带 `--node` 时走节点维护 | [平台升级](docs/operations.md#平台升级)、[节点维护升级](docs/operations.md#节点维护升级) |
 | `kosadm upgrade extension` | 以替换组件声明升级扩展 | [扩展升级](docs/operations.md#扩展升级) |
 | `kosadm uninstall` | 移除安装并输出遗留清单 | [卸载](docs/operations.md#卸载) |
+| `kosadm instance-preview-keys rotate\|retire` | 轮换或退休实例预览密钥 | [实例预览密钥](docs/operations.md#实例预览密钥) |
 | `kosadm rescue` | 只读检查原生资源 | [救援](docs/operations.md#救援) |
 | `kosadm status` | 只读报告安装与组件状态 | [状态](docs/operations.md#状态) |
 

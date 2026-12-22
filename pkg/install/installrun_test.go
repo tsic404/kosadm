@@ -3,6 +3,9 @@ package install
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +21,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	discoveryfake "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	kubernetesfake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
@@ -33,10 +38,11 @@ const fixtureCaller = "system:serviceaccount:kos-system:kos-installer"
 // out; every surface scan looks for exactly this string.
 const fixtureOneTimePassword = "prepared-one-time-secret"
 
-// renderedGVRs are the classes Render writes into a cluster.
+// renderedGVRs are the classes an installation writes into a cluster.
 var renderedGVRs = map[schema.GroupVersionResource]string{
 	{Version: "v1", Resource: "namespaces"}:                                              "NamespaceList",
 	{Version: "v1", Resource: "serviceaccounts"}:                                         "ServiceAccountList",
+	{Version: "v1", Resource: "secrets"}:                                                 "SecretList",
 	{Version: "v1", Resource: "services"}:                                                "ServiceList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}:        "ClusterRoleList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}: "ClusterRoleBindingList",
@@ -45,6 +51,10 @@ var renderedGVRs = map[schema.GroupVersionResource]string{
 	{Group: "apps", Version: "v1", Resource: "deployments"}:                              "DeploymentList",
 	{Group: "apps", Version: "v1", Resource: "daemonsets"}:                               "DaemonSetList",
 }
+
+// nodeResource is where the cluster serves the Node objects the topology
+// fixtures register.
+var nodeResource = schema.GroupVersionResource{Version: "v1", Resource: "nodes"}
 
 // renderedGVR resolves one rendered class by its resource name.
 func renderedGVR(resource string) schema.GroupVersionResource {
@@ -253,6 +263,7 @@ func newInstallFixture(t *testing.T) *installFixture {
 	for gvr, listKind := range renderedGVRs {
 		fixture.listKinds[gvr] = listKind
 	}
+	fixture.listKinds[nodeResource] = "NodeList"
 	return fixture
 }
 
@@ -263,6 +274,7 @@ func newFakeCluster(t *testing.T) *Cluster {
 	for gvr, listKind := range renderedGVRs {
 		listKinds[gvr] = listKind
 	}
+	listKinds[nodeResource] = "NodeList"
 	return &Cluster{
 		Dynamic:       dynamicfake.NewSimpleDynamicClientWithCustomListKinds(classScheme(listKinds), listKinds),
 		Kube:          &fixtureKube{Clientset: kubernetesfake.NewSimpleClientset(), discovery: preferredDiscovery{FakeDiscovery: &discoveryfake.FakeDiscovery{Fake: &clienttesting.Fake{}}}},
@@ -795,6 +807,183 @@ func TestInstallExternal__keepsTheControlPlaneOutOfTheManagedCluster(t *testing.
 	if items := fixture.objectsOf(t, renderedGVR("clusterroles"), ""); len(items) == 0 {
 		t.Fatal("the managed cluster holds no rendered permissions")
 	}
+}
+
+// topologyNodeNames names count nodes for one cluster in the topology matrix.
+func topologyNodeNames(prefix string, count int) []string {
+	names := make([]string, 0, count)
+	for index := 0; index < count; index++ {
+		names = append(names, fmt.Sprintf("%s-%d", prefix, index+1))
+	}
+	sort.Strings(names)
+	return names
+}
+
+// createKubeNodes registers one Node object per name in the client the
+// installation reads cluster membership from.
+func createKubeNodes(t *testing.T, kube kubernetes.Interface, names []string) {
+	t.Helper()
+	for _, name := range names {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if _, err := kube.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("register node %s: %v", name, err)
+		}
+	}
+}
+
+// kubeNodeNames reads the node list back from the same client the entry
+// received.
+func kubeNodeNames(t *testing.T, kube kubernetes.Interface) []string {
+	t.Helper()
+	list, err := kube.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("read cluster nodes: %v", err)
+	}
+	names := make([]string, 0, len(list.Items))
+	for _, node := range list.Items {
+		names = append(names, node.Name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// createDynamicNodes writes Node objects into the dynamic client the upgrade
+// entry receives, so the same topology is visible on both entry points.
+func createDynamicNodes(t *testing.T, client dynamic.Interface, names []string) {
+	t.Helper()
+	for _, name := range names {
+		node := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Node",
+			"metadata":   map[string]any{"name": name},
+		}}
+		if _, err := client.Resource(nodeResource).Create(context.Background(), node, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("register dynamic node %s: %v", name, err)
+		}
+	}
+}
+
+// dynamicNodeNames reads the node list back from the dynamic client the
+// upgrade entry receives.
+func dynamicNodeNames(t *testing.T, client dynamic.Interface) []string {
+	t.Helper()
+	list, err := client.Resource(nodeResource).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("read cluster nodes: %v", err)
+	}
+	names := make([]string, 0, len(list.Items))
+	for _, node := range list.Items {
+		names = append(names, node.GetName())
+	}
+	sort.Strings(names)
+	return names
+}
+
+// assertNodeTopology fails when the node list read back from the client does
+// not match the case's precondition.
+func assertNodeTopology(t *testing.T, layer, cluster string, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s topology for %s = %v, want %v", layer, cluster, got, want)
+	}
+}
+
+// newTopologyInstallFixture builds one installation whose clients carry the
+// case's node topology and verifies the node list read back from each client
+// the entry receives.
+func newTopologyInstallFixture(t *testing.T, testCase replicaTopologyCase) (*installFixture, *Installer, []string, []string) {
+	t.Helper()
+	plan := testCase.plan
+	fixture := newInstallFixture(t)
+	managedNodes := topologyNodeNames("managed-node", testCase.managedNodes)
+	fixture.nodes = fixtureNodes{names: managedNodes}
+	if plan.Mode == ModeBootstrap {
+		fixture.provisioner = &fixtureProvisioner{}
+		fixture.ready = func(context.Context) error { return nil }
+	}
+	var carrierNodes []string
+	if testCase.external {
+		fixture.controlPlane = newFakeCluster(t)
+		carrierNodes = topologyNodeNames("carrier-node", testCase.carrierNodes)
+	}
+	runner := fixture.build(t, plan)
+	createKubeNodes(t, fixture.kube, managedNodes)
+	createDynamicNodes(t, fixture.dynamic, managedNodes)
+	assertNodeTopology(t, "install entry", "managed", kubeNodeNames(t, fixture.kube), managedNodes)
+	assertNodeTopology(t, "upgrade entry", "managed", dynamicNodeNames(t, fixture.dynamic), managedNodes)
+	if testCase.external {
+		createKubeNodes(t, fixture.controlPlane.Kube, carrierNodes)
+		createDynamicNodes(t, fixture.controlPlane.Dynamic, carrierNodes)
+		assertNodeTopology(t, "install entry", "carrier", kubeNodeNames(t, fixture.controlPlane.Kube), carrierNodes)
+		assertNodeTopology(t, "upgrade entry", "carrier", dynamicNodeNames(t, fixture.controlPlane.Dynamic), carrierNodes)
+	}
+	return fixture, runner, managedNodes, carrierNodes
+}
+
+// assertNoControlPlaneDeployment fails when the managed cluster holds a
+// control-plane Deployment after the named stage.
+func assertNoControlPlaneDeployment(t *testing.T, client dynamic.Interface, namespace, stage string) {
+	t.Helper()
+	list, err := client.Resource(deploymentResource).Namespace(namespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list Deployments after %s: %v", stage, err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("managed cluster holds %d Deployments after %s, want 0", len(list.Items), stage)
+	}
+}
+
+// TestInstall__deliversOneControlPlaneReplicaForEveryInstallFormAndNodeCount
+// pins ADM-TC-93's T on what installation writes across the topology matrix:
+// each case registers and reads back its actual node topology, the installed
+// control-plane Deployment asks for one replica, and the external form writes
+// no control-plane workload into the managed cluster.
+func TestInstall__deliversOneControlPlaneReplicaForEveryInstallFormAndNodeCount(t *testing.T) {
+	for _, testCase := range controlPlaneReplicaTopologies() {
+		t.Run(testCase.name, func(t *testing.T) {
+			plan := testCase.plan
+			fixture, runner, _, _ := newTopologyInstallFixture(t, testCase)
+			if got := plan.Commitment().Replicas; got != 1 {
+				t.Fatalf("install plan commitment replicas = %d, want 1", got)
+			}
+			var result Result
+			var err error
+			switch plan.Mode {
+			case ModeExisting:
+				result, err = runner.Install(context.Background())
+			case ModeBootstrap:
+				result, err = runner.Bootstrap(context.Background())
+			case ModeExternal:
+				result, err = runner.InstallExternal(context.Background())
+			}
+			if err != nil || !result.Completed {
+				t.Fatalf("install = %+v, %v", result, err)
+			}
+			if testCase.external {
+				assertNoControlPlaneDeployment(t, fixture.dynamic, plan.Namespace, "install")
+				installed := installedControlPlaneDeployment(t, fixture.controlPlane.Dynamic, plan.Namespace)
+				if got := deploymentReplicas(t, installed); got != 1 {
+					t.Fatalf("installed control-plane replicas = %d, want 1", got)
+				}
+				return
+			}
+			installed := installedControlPlaneDeployment(t, fixture.dynamic, plan.Namespace)
+			if got := deploymentReplicas(t, installed); got != 1 {
+				t.Fatalf("installed control-plane replicas = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// installedControlPlaneDeployment reads the control-plane Deployment an
+// installation left in the cluster that runs it.
+func installedControlPlaneDeployment(t *testing.T, client dynamic.Interface, namespace string) *unstructured.Unstructured {
+	t.Helper()
+	object, err := client.Resource(deploymentResource).Namespace(namespace).Get(context.Background(), ControlPlaneName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read installed control-plane Deployment: %v", err)
+	}
+	return object
 }
 
 // TestBootstrap__reportsTheDeclaredNodesAndTheCommitment pins C-54's bootstrap

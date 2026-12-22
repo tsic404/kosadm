@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,10 +20,13 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/tsic404/kosd/pkg/approval"
+	"github.com/tsic404/kosd/pkg/credential"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
+
+	"github.com/tsic404/kosadm/pkg/previewkeys"
 )
 
 // Defaults that bound one installation run. The quiet window is the C-15
@@ -715,7 +719,27 @@ func (i *Installer) createPermissions(ctx context.Context) error {
 			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
 				return err
 			}
-		case "serviceaccounts", "clusterrolebindings", "roles", "rolebindings",
+		case "roles":
+			// A re-run over an older installation has to narrow the
+			// control-plane Role's secret grants, not keep whatever rules it
+			// shipped with (KOSD-C-140); an unowned namesake is a conflict.
+			created, err := applyRoleRules(ctx, i.managed().Dynamic, document)
+			if err != nil {
+				return err
+			}
+			if created {
+				i.created = append(i.created, createdObject{
+					cluster:   i.managed(),
+					gvr:       document.GVR,
+					namespace: document.Object.GetNamespace(),
+					name:      document.Object.GetName(),
+				})
+			}
+		case "rolebindings":
+			if err := i.ensureOwnedDocument(ctx, i.managed(), document); err != nil {
+				return err
+			}
+		case "serviceaccounts", "clusterrolebindings",
 			"secrets", "configmaps", "deployments", "services":
 			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
 				return err
@@ -820,6 +844,30 @@ func (i *Installer) createControlPlane(ctx context.Context) error {
 		cluster = i.controlPlane()
 		render = RenderControlPlane
 	}
+	created, err := previewkeys.Ensure(ctx, cluster.Dynamic, i.plan.Namespace,
+		map[string]string{markers.ManagedBy: write.ManagedByValue})
+	if err != nil {
+		return err
+	}
+	if created {
+		i.created = append(i.created, createdObject{
+			cluster:   cluster,
+			gvr:       schema.GroupVersionResource{Version: "v1", Resource: "secrets"},
+			namespace: i.plan.Namespace,
+			name:      previewkeys.SecretName,
+		})
+	}
+	if err := ensureControlPlaneRecordSecrets(ctx, cluster.Dynamic, i.plan.Namespace,
+		map[string]string{markers.ManagedBy: write.ManagedByValue}, func(name string) {
+			i.created = append(i.created, createdObject{
+				cluster:   cluster,
+				gvr:       schema.GroupVersionResource{Version: "v1", Resource: "secrets"},
+				namespace: i.plan.Namespace,
+				name:      name,
+			})
+		}); err != nil {
+		return err
+	}
 	documents, err := render(i.plan)
 	if err != nil {
 		return err
@@ -828,6 +876,33 @@ func (i *Installer) createControlPlane(ctx context.Context) error {
 		switch document.GVR.Resource {
 		case "deployments", "services":
 			if err := i.ensureDocument(ctx, cluster, document); err != nil {
+				return err
+			}
+		case "roles":
+			if i.plan.Mode != ModeExternal {
+				continue
+			}
+			// The external control-plane cluster holds the preview key ring
+			// (KOSD-C-140), so the identity that runs there needs the rendered
+			// namespaced Role; a re-run over an older installation narrows it
+			// the same way the in-cluster form does.
+			created, err := applyRoleRules(ctx, cluster.Dynamic, document)
+			if err != nil {
+				return err
+			}
+			if created {
+				i.created = append(i.created, createdObject{
+					cluster:   cluster,
+					gvr:       document.GVR,
+					namespace: document.Object.GetNamespace(),
+					name:      document.Object.GetName(),
+				})
+			}
+		case "rolebindings":
+			if i.plan.Mode != ModeExternal {
+				continue
+			}
+			if err := i.ensureOwnedDocument(ctx, cluster, document); err != nil {
 				return err
 			}
 		case "serviceaccounts":
@@ -839,6 +914,111 @@ func (i *Installer) createControlPlane(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// controlPlaneRecordSecret is one named Secret the control plane updates in
+// place. Initial data is only set where the reader expects an existing key:
+// the attempt ledger updates an already-present Secret and would write into a
+// nil data map when the Secret was created without one.
+type controlPlaneRecordSecret struct {
+	name string
+	data map[string]string
+}
+
+// controlPlaneRecordSecrets are the two Secrets the control plane maintains
+// by name in its own namespace for channel credentials and the attempt ledger
+// (KOSD-C-14, KOSD-C-114). The installer creates them because the
+// control-plane Role grants no generic Secret create: a create grant would
+// also let a replica provision a missing preview key ring (KOSD-C-140).
+var controlPlaneRecordSecrets = []controlPlaneRecordSecret{
+	{name: credential.CredentialSecret},
+	{name: credential.AttemptLedger, data: map[string]string{
+		credential.AttemptLedgerKey: base64.StdEncoding.EncodeToString([]byte("{}")),
+	}},
+}
+
+// ensureControlPlaneRecordSecrets creates the missing credential records the
+// narrowed Role lets the control plane update by name. Existing records are
+// left untouched whether the installation labelled them or an older control
+// plane created them, so no stored credentials or attempts are ever replaced.
+// Every created record is reported as soon as it lands so a later failure can
+// roll it back.
+func ensureControlPlaneRecordSecrets(ctx context.Context, client dynamic.Interface, namespace string, labels map[string]string, onCreated func(string)) error {
+	resource := client.Resource(schema.GroupVersionResource{Version: "v1", Resource: "secrets"}).Namespace(namespace)
+	for _, record := range controlPlaneRecordSecrets {
+		metadata := map[string]any{"name": record.name, "namespace": namespace}
+		if len(labels) > 0 {
+			stamped := make(map[string]any, len(labels))
+			for key, value := range labels {
+				stamped[key] = value
+			}
+			metadata["labels"] = stamped
+		}
+		object := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   metadata,
+			"type":       "Opaque",
+		}}
+		if len(record.data) > 0 {
+			data := make(map[string]any, len(record.data))
+			for key, value := range record.data {
+				data[key] = value
+			}
+			object.Object["data"] = data
+		}
+		_, err := resource.Create(ctx, object, metav1.CreateOptions{FieldManager: InstallerServiceAccount})
+		switch {
+		case err == nil:
+			if onCreated != nil {
+				onCreated(record.name)
+			}
+		case apierrors.IsAlreadyExists(err):
+			continue
+		default:
+			return fmt.Errorf("create control-plane record %s: %w", record.name, err)
+		}
+	}
+	return nil
+}
+
+// ensureOwnedDocument creates one rendered RoleBinding when it is missing and
+// refuses a same-name object the installation does not own, so an install
+// never silently accepts or takes over someone else's binding.
+func (i *Installer) ensureOwnedDocument(ctx context.Context, cluster *Cluster, document Document) error {
+	var writable dynamic.ResourceInterface = cluster.Dynamic.Resource(document.GVR)
+	if namespace := document.Object.GetNamespace(); namespace != "" {
+		writable = cluster.Dynamic.Resource(document.GVR).Namespace(namespace)
+	}
+	name := document.Object.GetName()
+	for attempt := 0; attempt < 2; attempt++ {
+		current, err := writable.Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case err == nil:
+			if current.GetLabels()[markers.ManagedBy] != write.ManagedByValue {
+				return fmt.Errorf("%w: %s %s/%s does not carry %q=%q", ErrRBACObjectUnowned,
+					document.GVR.Resource, document.Object.GetNamespace(), name, markers.ManagedBy, write.ManagedByValue)
+			}
+			return nil
+		case !apierrors.IsNotFound(err):
+			return fmt.Errorf("read %s %s: %w", document.GVR.Resource, name, err)
+		}
+		if _, err := writable.Create(ctx, document.Object, metav1.CreateOptions{FieldManager: InstallerServiceAccount}); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				continue
+			}
+			return fmt.Errorf("create %s %s: %w", document.GVR.Resource, name, err)
+		}
+		i.created = append(i.created, createdObject{
+			cluster:   cluster,
+			gvr:       document.GVR,
+			namespace: document.Object.GetNamespace(),
+			name:      name,
+		})
+		return nil
+	}
+	return fmt.Errorf("%w: %s %s/%s kept reappearing while installing", ErrRBACObjectUnowned,
+		document.GVR.Resource, document.Object.GetNamespace(), name)
 }
 
 // ensureDocument creates one rendered object in cluster when it is missing.
