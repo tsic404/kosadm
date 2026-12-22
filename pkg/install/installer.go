@@ -2,10 +2,12 @@ package install
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,10 +23,13 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/tsic404/kosd/pkg/approval"
+	"github.com/tsic404/kosd/pkg/credential"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
+
+	"github.com/tsic404/kosadm/pkg/previewkeys"
 )
 
 // Defaults that bound one installation run. The quiet window is the C-15
@@ -240,6 +245,9 @@ type createdObject struct {
 	uid         string
 	isNamespace bool
 	definition  bool
+	// uncertain marks an object whose create failed without a definitive
+	// answer: rollback must neither delete it by name nor report it removed.
+	uncertain bool
 }
 
 // managed returns the cluster the installation reconciles: the configured
@@ -262,6 +270,21 @@ func (i *Installer) clusterOf(created createdObject) *Cluster {
 		return created.cluster
 	}
 	return i.managed()
+}
+
+// clusterIdentity names one cluster by the clients that reach it, so the same
+// cluster wrapped in a fresh Cluster value compares equal.
+type clusterIdentity struct {
+	dynamic    dynamic.Interface
+	kube       kubernetes.Interface
+	extensions apiextensionsclientset.Interface
+}
+
+func clusterIdentityOf(cluster *Cluster) clusterIdentity {
+	if cluster == nil {
+		return clusterIdentity{}
+	}
+	return clusterIdentity{dynamic: cluster.Dynamic, kube: cluster.Kube, extensions: cluster.APIExtensions}
 }
 
 // New validates the wiring of one installation.
@@ -807,7 +830,28 @@ func (i *Installer) createPermissions(ctx context.Context) error {
 			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
 				return err
 			}
-		case "serviceaccounts", "clusterrolebindings", "roles", "rolebindings",
+		case "roles":
+			// A re-run over an older installation has to narrow the
+			// control-plane Role's secret grants, not keep whatever rules it
+			// shipped with (KOSD-C-140); an unowned namesake is a conflict.
+			created, uid, err := i.applyRoleRules(ctx, i.managed(), document)
+			if err != nil {
+				return err
+			}
+			if created {
+				i.created = append(i.created, createdObject{
+					cluster:   i.managed(),
+					gvr:       document.GVR,
+					namespace: document.Object.GetNamespace(),
+					name:      document.Object.GetName(),
+					uid:       uid,
+				})
+			}
+		case "rolebindings":
+			if err := i.ensureOwnedDocument(ctx, i.managed(), document); err != nil {
+				return err
+			}
+		case "serviceaccounts", "clusterrolebindings",
 			"secrets", "configmaps", "deployments", "services":
 			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
 				return err
@@ -895,17 +939,30 @@ func (i *Installer) createCredential(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	created, err := i.writeCredential(ctx, raw, expiresAt)
+	written, err := i.writeCredential(ctx, raw, expiresAt)
 	if err != nil {
+		if written.Uncertain {
+			i.created = append(i.created, createdObject{
+				cluster:   i.controlPlane(),
+				gvr:       schema.GroupVersionResource{Version: "v1", Resource: "secrets"},
+				namespace: i.plan.Namespace,
+				name:      ManagedCredentialSecret,
+				uncertain: true,
+			})
+		}
 		return err
 	}
-	if created {
+	if written.Created {
 		i.created = append(i.created, createdObject{
 			cluster:   i.controlPlane(),
 			gvr:       schema.GroupVersionResource{Version: "v1", Resource: "secrets"},
 			namespace: i.plan.Namespace,
 			name:      ManagedCredentialSecret,
+			uid:       written.UID,
 		})
+		if written.UID == "" {
+			return fmt.Errorf("InstallIdentityResidual: create secrets %s returned no UID", ManagedCredentialSecret)
+		}
 	}
 	return nil
 }
@@ -920,6 +977,56 @@ func (i *Installer) createControlPlane(ctx context.Context) error {
 		cluster = i.controlPlane()
 		render = RenderControlPlane
 	}
+	if err := i.ensurePreviewKeyRing(ctx, cluster); err != nil {
+		return err
+	}
+	secrets := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	if err := ensureControlPlaneRecordSecrets(ctx, cluster.Dynamic, i.plan.Namespace,
+		map[string]string{markers.ManagedBy: write.ManagedByValue}, recordSecretHooks{
+			beforeCreate: func(name string) error {
+				return i.ledgerPreregisterCreate("Secret", "v1", i.plan.Namespace, name)
+			},
+			onExisting: func(name string) error {
+				return i.ledgerDropCreate("Secret", i.plan.Namespace, name)
+			},
+			onUncertain: func(name string) error {
+				i.created = append(i.created, createdObject{
+					cluster:   cluster,
+					gvr:       secrets,
+					namespace: i.plan.Namespace,
+					name:      name,
+					uncertain: true,
+				})
+				return nil
+			},
+			onRefused: func(name string) error {
+				return i.ledgerDropCreate("Secret", i.plan.Namespace, name)
+			},
+			onCreated: func(name, uid string) error {
+				if uid == "" {
+					i.created = append(i.created, createdObject{
+						cluster:   cluster,
+						gvr:       secrets,
+						namespace: i.plan.Namespace,
+						name:      name,
+					})
+					return fmt.Errorf("InstallIdentityResidual: create secrets %s returned no UID", name)
+				}
+				if err := i.ledgerRecordCreateUID("Secret", i.plan.Namespace, name, uid); err != nil {
+					return err
+				}
+				i.created = append(i.created, createdObject{
+					cluster:   cluster,
+					gvr:       secrets,
+					namespace: i.plan.Namespace,
+					name:      name,
+					uid:       uid,
+				})
+				return nil
+			},
+		}); err != nil {
+		return err
+	}
 	documents, err := render(i.plan)
 	if err != nil {
 		return err
@@ -928,6 +1035,34 @@ func (i *Installer) createControlPlane(ctx context.Context) error {
 		switch document.GVR.Resource {
 		case "deployments", "services":
 			if err := i.ensureDocument(ctx, cluster, document); err != nil {
+				return err
+			}
+		case "roles":
+			if i.plan.Mode != ModeExternal {
+				continue
+			}
+			// The external control-plane cluster holds the preview key ring
+			// (KOSD-C-140), so the identity that runs there needs the rendered
+			// namespaced Role; a re-run over an older installation narrows it
+			// the same way the in-cluster form does.
+			created, uid, err := i.applyRoleRules(ctx, cluster, document)
+			if err != nil {
+				return err
+			}
+			if created {
+				i.created = append(i.created, createdObject{
+					cluster:   cluster,
+					gvr:       document.GVR,
+					namespace: document.Object.GetNamespace(),
+					name:      document.Object.GetName(),
+					uid:       uid,
+				})
+			}
+		case "rolebindings":
+			if i.plan.Mode != ModeExternal {
+				continue
+			}
+			if err := i.ensureOwnedDocument(ctx, cluster, document); err != nil {
 				return err
 			}
 		case "serviceaccounts":
@@ -939,6 +1074,155 @@ func (i *Installer) createControlPlane(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// controlPlaneRecordSecret is one named Secret the control plane updates in
+// place. Initial data is only set where the reader expects an existing key:
+// the attempt ledger updates an already-present Secret and would write into a
+// nil data map when the Secret was created without one.
+type controlPlaneRecordSecret struct {
+	name string
+	data map[string]string
+}
+
+// controlPlaneRecordSecrets are the two Secrets the control plane maintains
+// by name in its own namespace for channel credentials and the attempt ledger
+// (KOSD-C-14, KOSD-C-114). The installer creates them because the
+// control-plane Role grants no generic Secret create: a create grant would
+// also let a replica provision a missing preview key ring (KOSD-C-140).
+var controlPlaneRecordSecrets = []controlPlaneRecordSecret{
+	{name: credential.CredentialSecret},
+	{name: credential.AttemptLedger, data: map[string]string{
+		credential.AttemptLedgerKey: base64.StdEncoding.EncodeToString([]byte("{}")),
+	}},
+}
+
+// ensureControlPlaneRecordSecrets creates the missing credential records the
+// narrowed Role lets the control plane update by name. Existing records are
+// left untouched whether the installation labelled them or an older control
+// plane created them, so no stored credentials or attempts are ever replaced.
+// Every created record is reported as soon as it lands so a later failure can
+// roll it back.
+// recordSecretHooks let a caller register each record Secret with the
+// operation ledger around the create (ADM-C-54). Any hook may be nil.
+type recordSecretHooks struct {
+	// beforeCreate runs before the API create of record name.
+	beforeCreate func(name string) error
+	// onExisting runs when the record already exists, so a caller that
+	// pre-registered the create drops the intent.
+	onExisting func(name string) error
+	// onUncertain runs when the create failed without an AlreadyExists answer,
+	// so the record may still exist and the caller must not claim it rolled back.
+	onUncertain func(name string) error
+	// onRefused runs when the create failed with a definitive refusal, so the
+	// record was not created and the caller drops the pre-registered intent.
+	onRefused func(name string) error
+	// onCreated receives each newly created record and its UID.
+	onCreated func(name, uid string) error
+}
+
+func ensureControlPlaneRecordSecrets(ctx context.Context, client dynamic.Interface, namespace string, labels map[string]string, hooks recordSecretHooks) error {
+	resource := client.Resource(schema.GroupVersionResource{Version: "v1", Resource: "secrets"}).Namespace(namespace)
+	for _, record := range controlPlaneRecordSecrets {
+		if hooks.beforeCreate != nil {
+			if err := hooks.beforeCreate(record.name); err != nil {
+				return err
+			}
+		}
+		metadata := map[string]any{"name": record.name, "namespace": namespace}
+		if len(labels) > 0 {
+			stamped := make(map[string]any, len(labels))
+			for key, value := range labels {
+				stamped[key] = value
+			}
+			metadata["labels"] = stamped
+		}
+		object := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   metadata,
+			"type":       "Opaque",
+		}}
+		if len(record.data) > 0 {
+			data := make(map[string]any, len(record.data))
+			for key, value := range record.data {
+				data[key] = value
+			}
+			object.Object["data"] = data
+		}
+		created, err := resource.Create(ctx, object, metav1.CreateOptions{FieldManager: InstallerServiceAccount})
+		switch {
+		case err == nil:
+			if hooks.onCreated != nil {
+				if err := hooks.onCreated(record.name, string(created.GetUID())); err != nil {
+					return err
+				}
+			}
+		case apierrors.IsAlreadyExists(err):
+			if hooks.onExisting != nil {
+				if err := hooks.onExisting(record.name); err != nil {
+					return err
+				}
+			}
+			continue
+		default:
+			if createOutcomeUncertain(err) {
+				if hooks.onUncertain == nil {
+					return fmt.Errorf("create control-plane record %s: %w", record.name, err)
+				}
+				if hookErr := hooks.onUncertain(record.name); hookErr != nil {
+					return errors.Join(err, hookErr)
+				}
+			} else if hooks.onRefused != nil {
+				if hookErr := hooks.onRefused(record.name); hookErr != nil {
+					return errors.Join(err, hookErr)
+				}
+			}
+			return fmt.Errorf("create control-plane record %s: %w", record.name, err)
+		}
+	}
+	return nil
+}
+
+// ensureOwnedDocument creates one rendered RoleBinding when it is missing and
+// refuses a same-name object the installation does not own, so an install
+// never silently accepts or takes over someone else's binding.
+func (i *Installer) ensureOwnedDocument(ctx context.Context, cluster *Cluster, document Document) error {
+	var writable dynamic.ResourceInterface = cluster.Dynamic.Resource(document.GVR)
+	if namespace := document.Object.GetNamespace(); namespace != "" {
+		writable = cluster.Dynamic.Resource(document.GVR).Namespace(namespace)
+	}
+	name := document.Object.GetName()
+	for attempt := 0; attempt < 2; attempt++ {
+		current, err := writable.Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case err == nil:
+			if current.GetLabels()[markers.ManagedBy] != write.ManagedByValue {
+				return fmt.Errorf("%w: %s %s/%s does not carry %q=%q", ErrRBACObjectUnowned,
+					document.GVR.Resource, document.Object.GetNamespace(), name, markers.ManagedBy, write.ManagedByValue)
+			}
+			return nil
+		case !apierrors.IsNotFound(err):
+			return fmt.Errorf("read %s %s: %w", document.GVR.Resource, name, err)
+		}
+		created, uid, err := i.ensureDynamic(ctx, cluster, document.GVR, document.Object)
+		if err != nil {
+			return err
+		}
+		if !created {
+			continue
+		}
+		i.created = append(i.created, createdObject{
+			cluster:   cluster,
+			gvr:       document.GVR,
+			namespace: document.Object.GetNamespace(),
+			name:      name,
+			uid:       uid,
+		})
+		return nil
+	}
+	return fmt.Errorf("%w: %s %s/%s kept reappearing while installing", ErrRBACObjectUnowned,
+		document.GVR.Resource, document.Object.GetNamespace(), name)
 }
 
 // ensureDocument creates one rendered object in cluster when it is missing.
@@ -959,6 +1243,89 @@ func (i *Installer) ensureDocument(ctx context.Context, cluster *Cluster, docume
 	return nil
 }
 
+// ledgerPreregisterCreate writes one create intent to the operation ledger
+// (ADM-C-54) when this run carries a state store.
+func (i *Installer) ledgerPreregisterCreate(kind, apiVersion, namespace, name string) error {
+	if i.store == nil || i.suppressLedger {
+		return nil
+	}
+	return i.store.preregisterCreate(LedgerObject{
+		APIVersion: apiVersion, Kind: kind, Namespace: namespace, Name: name,
+	})
+}
+
+// ledgerDropCreate removes a create intent whose object already existed.
+func (i *Installer) ledgerDropCreate(kind, namespace, name string) error {
+	if i.store == nil || i.suppressLedger {
+		return nil
+	}
+	return i.store.dropCreate(kind, namespace, name)
+}
+
+// ledgerRecordCreateUID records the UID the API read back for a created
+// object, so rollback can prove what it removes (ADM-C-54).
+func (i *Installer) ledgerRecordCreateUID(kind, namespace, name, uid string) error {
+	if i.store == nil || i.suppressLedger {
+		return nil
+	}
+	return i.store.recordCreateUID(kind, namespace, name, uid)
+}
+
+// ensurePreviewKeyRing provisions the preview key ring through the operation
+// ledger: the intent is registered before the create, and the identity of the
+// Secret is the one the create response carried, never a later by-name read
+// that a same-name replacement could answer (ADM-C-54, KOSD-C-140). A create
+// whose outcome is unknown keeps its intent and is never rolled back as if it
+// had been removed; only a confirmed absence drops the intent.
+func (i *Installer) ensurePreviewKeyRing(ctx context.Context, cluster *Cluster) error {
+	if err := i.ledgerPreregisterCreate("Secret", "v1", i.plan.Namespace, previewkeys.SecretName); err != nil {
+		return err
+	}
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	result, err := previewkeys.Ensure(ctx, cluster.Dynamic, i.plan.Namespace,
+		map[string]string{markers.ManagedBy: write.ManagedByValue})
+	if err != nil {
+		if result.Uncertain {
+			i.created = append(i.created, createdObject{
+				cluster:   cluster,
+				gvr:       gvr,
+				namespace: i.plan.Namespace,
+				name:      previewkeys.SecretName,
+				uncertain: true,
+			})
+			return fmt.Errorf("InstallIdentityResidual: create secrets %s outcome unknown: %w", previewkeys.SecretName, err)
+		}
+		if dropErr := i.ledgerDropCreate("Secret", i.plan.Namespace, previewkeys.SecretName); dropErr != nil {
+			return errors.Join(err, dropErr)
+		}
+		return err
+	}
+	if !result.Created {
+		return i.ledgerDropCreate("Secret", i.plan.Namespace, previewkeys.SecretName)
+	}
+	uid := result.UID
+	if uid == "" {
+		i.created = append(i.created, createdObject{
+			cluster:   cluster,
+			gvr:       gvr,
+			namespace: i.plan.Namespace,
+			name:      previewkeys.SecretName,
+		})
+		return fmt.Errorf("InstallIdentityResidual: create secrets %s returned no UID", previewkeys.SecretName)
+	}
+	if err := i.ledgerRecordCreateUID("Secret", i.plan.Namespace, previewkeys.SecretName, uid); err != nil {
+		return err
+	}
+	i.created = append(i.created, createdObject{
+		cluster:   cluster,
+		gvr:       gvr,
+		namespace: i.plan.Namespace,
+		name:      previewkeys.SecretName,
+		uid:       uid,
+	})
+	return nil
+}
+
 // ensureDynamic creates one object in cluster; an existing object is left as it
 // is, so a repeated installation does not roll back someone else's object.
 func (i *Installer) ensureDynamic(ctx context.Context, cluster *Cluster, gvr schema.GroupVersionResource, object *unstructured.Unstructured) (bool, string, error) {
@@ -969,7 +1336,7 @@ func (i *Installer) ensureDynamic(ctx context.Context, cluster *Cluster, gvr sch
 			return false, "", err
 		}
 	}
-	_, err := i.createDynamic(ctx, cluster.Dynamic, gvr, object)
+	created, err := i.createDynamic(ctx, cluster.Dynamic, gvr, object)
 	if apierrors.IsAlreadyExists(err) {
 		if i.store != nil && !i.suppressLedger {
 			if dropErr := i.store.dropCreate(object.GetKind(), object.GetNamespace(), object.GetName()); dropErr != nil {
@@ -979,18 +1346,33 @@ func (i *Installer) ensureDynamic(ctx context.Context, cluster *Cluster, gvr sch
 		return false, "", nil
 	}
 	if err != nil {
+		if createOutcomeUncertain(err) {
+			// The create failed without a definitive answer: keep the ledger
+			// intent and record the object so rollback neither deletes it by
+			// name nor reports the run rolled back.
+			i.created = append(i.created, createdObject{
+				cluster:   cluster,
+				gvr:       gvr,
+				namespace: object.GetNamespace(),
+				name:      object.GetName(),
+				uncertain: true,
+			})
+		} else if dropErr := i.ledgerDropCreate(object.GetKind(), object.GetNamespace(), object.GetName()); dropErr != nil {
+			return false, "", errors.Join(err, dropErr)
+		}
 		return false, "", fmt.Errorf("create %s %s: %w", gvr.Resource, object.GetName(), err)
 	}
-	var writable dynamic.ResourceInterface = cluster.Dynamic.Resource(gvr)
-	if namespace := object.GetNamespace(); namespace != "" {
-		writable = cluster.Dynamic.Resource(gvr).Namespace(namespace)
+	uid := ""
+	if created != nil {
+		uid = string(created.GetUID())
 	}
-	live, getErr := writable.Get(ctx, object.GetName(), metav1.GetOptions{})
-	if getErr != nil {
-		return false, "", fmt.Errorf("read back %s %s after create: %w", gvr.Resource, object.GetName(), getErr)
-	}
-	uid := string(live.GetUID())
 	if uid == "" {
+		i.created = append(i.created, createdObject{
+			cluster:   cluster,
+			gvr:       gvr,
+			namespace: object.GetNamespace(),
+			name:      object.GetName(),
+		})
 		return false, "", fmt.Errorf("InstallIdentityResidual: create %s %s returned no UID", gvr.Resource, object.GetName())
 	}
 	if i.store != nil && !i.suppressLedger {
@@ -1007,6 +1389,22 @@ func (i *Installer) createDynamic(ctx context.Context, client dynamic.Interface,
 		writable = client.Resource(gvr).Namespace(namespace)
 	}
 	return writable.Create(ctx, object, metav1.CreateOptions{FieldManager: "kos-installer"})
+}
+
+// createOutcomeUncertain reports whether a failed create may still have stored
+// the object. An HTTP answer the server produced is a definitive refusal
+// unless it is a server-side failure or a timeout; anything else leaves the
+// outcome unknown.
+func createOutcomeUncertain(err error) bool {
+	if err == nil || apierrors.IsAlreadyExists(err) {
+		return false
+	}
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return true
+	}
+	code := status.Status().Code
+	return code >= 500 || code == 408
 }
 
 // createFirstOwner creates the first Owner and keeps its one-time password for
@@ -1092,6 +1490,11 @@ func (i *Installer) waitWindow(ctx context.Context, classes []schema.GroupKind) 
 func (i *Installer) rollback(ctx context.Context) error {
 	retainLedger := i.plan.Mode != ModeExternal && approvalLedgerRetainedOnStop(i.stopped)
 	problems := make([]error, 0)
+	type namespaceKey struct {
+		cluster   clusterIdentity
+		namespace string
+	}
+	residualSecrets := map[namespaceKey][]string{}
 	for index := len(i.created) - 1; index >= 0; index-- {
 		if retainLedger && retainsApprovalLedger(i.created[index]) {
 			continue
@@ -1102,8 +1505,19 @@ func (i *Installer) rollback(ctx context.Context) error {
 		if retainsWindowConfig(i.created[index]) && i.preexistingNamespace() {
 			continue
 		}
+		if i.created[index].isNamespace {
+			key := namespaceKey{cluster: clusterIdentityOf(i.clusterOf(i.created[index])), namespace: i.created[index].name}
+			if names := residualSecrets[key]; len(names) > 0 {
+				problems = append(problems, fmt.Errorf("InstallIdentityResidual: namespace %s retained with residual secrets %s", i.created[index].name, strings.Join(names, ", ")))
+				continue
+			}
+		}
 		if err := i.remove(ctx, i.created[index]); err != nil {
 			problems = append(problems, err)
+			if i.created[index].gvr.Resource == "secrets" {
+				key := namespaceKey{cluster: clusterIdentityOf(i.clusterOf(i.created[index])), namespace: i.created[index].namespace}
+				residualSecrets[key] = append(residualSecrets[key], i.created[index].name)
+			}
 		}
 	}
 	return errors.Join(problems...)
@@ -1170,6 +1584,12 @@ func (i *Installer) remove(ctx context.Context, created createdObject) error {
 	case created.isNamespace:
 		return i.deleteNamespaceByUID(ctx, cluster, created.name, created.uid)
 	default:
+		if created.uncertain {
+			return fmt.Errorf("InstallIdentityResidual: %s %s create outcome is unknown", created.gvr.Resource, created.name)
+		}
+		if created.uid == "" {
+			return fmt.Errorf("InstallIdentityResidual: %s %s has no verified UID", created.gvr.Resource, created.name)
+		}
 		var writable dynamic.ResourceInterface = cluster.Dynamic.Resource(created.gvr)
 		if created.namespace != "" {
 			writable = cluster.Dynamic.Resource(created.gvr).Namespace(created.namespace)
@@ -1180,9 +1600,6 @@ func (i *Installer) remove(ctx context.Context, created createdObject) error {
 		}
 		if err != nil {
 			return fmt.Errorf("read %s %s before delete: %w", created.gvr.Resource, created.name, err)
-		}
-		if created.uid == "" {
-			return fmt.Errorf("InstallIdentityResidual: %s %s has no verified UID", created.gvr.Resource, created.name)
 		}
 		if string(live.GetUID()) != created.uid {
 			return fmt.Errorf("InstallIdentityResidual: %s %s UID %s does not match recorded UID %s", created.gvr.Resource, created.name, live.GetUID(), created.uid)

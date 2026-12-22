@@ -10,10 +10,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/credential"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/windowverification"
 	"github.com/tsic404/kosd/pkg/write"
+
+	"github.com/tsic404/kosadm/pkg/previewkeys"
 )
 
 // Document is one rendered object and the resource the install writes it
@@ -114,6 +117,13 @@ func Render(plan Plan) ([]Document, error) {
 // control-plane cluster holds (C-54): its own namespace, the ServiceAccount the
 // workload runs as, the workload and its service. The credential to the managed
 // cluster is written by the install run, because only the run can mint it.
+//
+// The cluster also holds the control-plane identity's namespaced Role and
+// RoleBinding. The external form keeps the preview key ring in this cluster
+// (KOSD-C-140), so the replicas that run here need their own read grant. That
+// hosting Role is rendered separately from the in-cluster one: it reads the
+// ring by name and holds no credential-record grant, because the hosting
+// identity never talks to the credential records.
 func RenderControlPlane(plan Plan) ([]Document, error) {
 	plan, err := plan.Normalize()
 	if err != nil {
@@ -141,6 +151,16 @@ func RenderControlPlane(plan Plan) ([]Document, error) {
 		},
 	}
 	documents = append(documents, controlPlaneDocuments(plan, labels)...)
+	documents = append(documents,
+		Document{
+			GVR:    schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"},
+			Object: hostingNamespaceRole(plan, labels),
+		},
+		Document{
+			GVR:    schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
+			Object: namespaceRoleBinding(plan, plan.Namespace, labels),
+		},
+	)
 	return sortedDocuments(documents), nil
 }
 
@@ -442,21 +462,24 @@ func clusterRole(plan Plan, labels map[string]any) *unstructured.Unstructured {
 // cluster-scoped kinds, because a Role cannot, and it is bound only to the
 // control-plane identity.
 func namespaceRole(plan Plan, namespace string, labels map[string]any) *unstructured.Unstructured {
+	return namespaceRoleWith(plan, namespace, labels, false)
+}
+
+// hostingNamespaceRole renders the control-plane Role of the cluster that
+// hosts the external control plane. Its identity reads the preview key ring
+// by name (KOSD-C-140) and nothing else in Secrets: the credential records are
+// read and written through the managed-cluster identity, so the hosting Role
+// carries neither get nor update nor patch on them.
+func hostingNamespaceRole(plan Plan, labels map[string]any) *unstructured.Unstructured {
+	return namespaceRoleWith(plan, plan.Namespace, labels, true)
+}
+
+func namespaceRoleWith(plan Plan, namespace string, labels map[string]any, hosting bool) *unstructured.Unstructured {
 	rules := []any{
 		rule([]string{""}, []string{
 			"configmaps", "endpoints", "events", "persistentvolumeclaims", "pods", "pods/log",
-			"secrets", "serviceaccounts", "services",
+			"serviceaccounts", "services",
 		}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-	}
-	if namespace == plan.Namespace {
-		// The runtime origin identity is split into its own ServiceAccount
-		// (KOSD-C-115); this role keeps only read access to the routing
-		// document, which the observer consumes (KOSD-C-130).
-		rules = append(rules,
-			namedRule([]string{""}, []string{"configmaps"}, []string{"get"}, []string{WindowRoutingConfigMap}),
-		)
-	}
-	rules = append(rules,
 		// The terminal executor opens a session into one container through
 		// the exec subresource (ADR-043); that subresource needs its own
 		// grant, and a session only creates one (KOSD-C-90).
@@ -468,7 +491,38 @@ func namespaceRole(plan Plan, namespace string, labels map[string]any) *unstruct
 		rule([]string{"policy"}, []string{"poddisruptionbudgets"}, []string{"get", "list", "watch"}),
 		rule([]string{""}, []string{"limitranges"}, []string{"get", "list", "watch"}),
 		rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-	)
+	}
+	if namespace == plan.Namespace {
+		// The runtime origin identity is split into its own ServiceAccount
+		// (KOSD-C-115); this role keeps only read access to the routing
+		// document, which the observer consumes (KOSD-C-130).
+		rules = append(rules,
+			namedRule([]string{""}, []string{"configmaps"}, []string{"get"}, []string{WindowRoutingConfigMap}),
+		)
+		// The control-plane replicas read the installation's preview key ring
+		// by name and their own credentials, and write only the two named
+		// records they own here (KOSD-C-140, KOSD-C-14, KOSD-C-114). RBAC
+		// cannot restrict create by resource name, and create on any Secret
+		// would let a replica provision a missing key ring, so no create is
+		// granted: the installer pre-creates the two credential records and is
+		// the only provisioner of the ring.
+		rules = append(rules,
+			namedRule([]string{""}, []string{"secrets"}, []string{"get"},
+				[]string{previewkeys.SecretName}),
+		)
+		if !hosting {
+			rules = append(rules,
+				namedRule([]string{""}, []string{"secrets"}, []string{"get", "update", "patch"},
+					[]string{credential.CredentialSecret, credential.AttemptLedger}),
+			)
+		}
+	} else {
+		// The application reconciler renders every object of a declared
+		// namespace, Secrets included (KOSD-C-04).
+		rules = append(rules,
+			rule([]string{""}, []string{"secrets"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		)
+	}
 	return object("rbac.authorization.k8s.io/v1", "Role", ControlPlaneName, namespace, map[string]any{
 		"metadata": map[string]any{"labels": labels},
 		"rules":    rules,
@@ -568,6 +622,14 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		// an executor the process answers every session with
 		// terminal_executor_unavailable (KOSD-C-90, KOSD-C-93).
 		"-terminal-executor", TerminalExecutorKubernetes,
+	}
+	if plan.Mode == ModeExternal {
+		// The process reads its kubeconfig from the -kubeconfig flag and falls
+		// back to the control-plane cluster's in-cluster configuration when it
+		// is empty, so the external form has to name the mounted credential
+		// explicitly; an environment variable alone leaves the workload on the
+		// cluster that only schedules it (KOSD-C-54).
+		args = append(args, "-kubeconfig", "/etc/kos/managed/"+ManagedCredentialKey)
 	}
 	// The database mount comes first: its directory may be a parent of the
 	// package directory, and a parent mounted after its child would hide it.

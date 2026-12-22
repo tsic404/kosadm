@@ -49,6 +49,57 @@ func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 	}
 }
 
+// TestControlPlaneDeploymentReadsTheManagedClusterFromTheKubeconfigFlag pins
+// the external form's connection to the managed cluster: the process reads its
+// kubeconfig from the -kubeconfig flag and falls back to the control-plane
+// cluster's in-cluster configuration when the flag is empty (KOSD-C-54), so
+// the rendered workload has to name the mounted credential file. A single
+// KUBECONFIG environment variable left the control plane reconciling the
+// cluster that merely schedules it and failing to list object definitions.
+func TestControlPlaneDeploymentReadsTheManagedClusterFromTheKubeconfigFlag(t *testing.T) {
+	credentialPath := "/etc/kos/managed/" + ManagedCredentialKey
+	singleCluster := map[string]Plan{
+		"existing-cluster": {Mode: ModeExisting, Owner: "owner"},
+		"bootstrap":        {Mode: ModeBootstrap, Owner: "owner", Nodes: 1},
+	}
+	for name, plan := range singleCluster {
+		deployment := deploymentDocument(t, renderedControlPlane(t, plan))
+		container := controlPlaneContainer(t, deployment)
+		if hasFlag(container, "-kubeconfig") {
+			t.Fatalf("%s: args = %v, want no -kubeconfig: the cluster it reconciles is its own", name, container["args"])
+		}
+	}
+	external := Plan{
+		Mode: ModeExternal, Owner: "owner",
+		Managed: ManagedEndpoint{Server: "https://managed.example:6443", Authority: []byte("authority")},
+	}
+	deployment := deploymentDocument(t, renderedControlPlane(t, external))
+	container := controlPlaneContainer(t, deployment)
+	if !hasArgument(container, "-kubeconfig", credentialPath) {
+		t.Fatalf("external: args = %v, want -kubeconfig %s", container["args"], credentialPath)
+	}
+	mounts, _ := container["volumeMounts"].([]any)
+	if !hasCredentialMount(mounts) {
+		t.Fatalf("external: volumeMounts = %v, want the managed-cluster credential mounted read-only", mounts)
+	}
+	volumes, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "volumes")
+	if err != nil {
+		t.Fatalf("external: volumes = %v", err)
+	}
+	for _, raw := range volumes {
+		volume, _ := raw.(map[string]any)
+		if volume["name"] != "managed-credential" {
+			continue
+		}
+		secret, _ := volume["secret"].(map[string]any)
+		if secret["secretName"] != ManagedCredentialSecret {
+			t.Fatalf("external: credential volume = %v, want secret %s", volume, ManagedCredentialSecret)
+		}
+		return
+	}
+	t.Fatalf("external: volumes = %v, want the managed-credential secret volume", volumes)
+}
+
 // TestControlPlaneDeploymentCarriesTheWindowVerificationEntry pins the private
 // window-token check on the single-cluster forms: the control plane mounts its
 // serving certificate and trusting authority read-only and is pointed at the

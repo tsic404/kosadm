@@ -47,6 +47,8 @@ Usage:
                              approve one backend to verify window tokens privately
   kosadm window-verification revoke  <system-component-uid> <package-digest> <app-id> <application-uid>
                              withdraw one approved backend
+  kosadm instance-preview-keys <rotate|retire> <id> [--namespace <ns>]
+                             rotate or retire an instance preview key
   kosadm help                print this text
 
 The upgrade forms are described by: kosadm upgrade help
@@ -102,6 +104,8 @@ func (c *cli) run(args []string, out io.Writer) error {
 		return c.runCapabilityIndex(args[1:], out)
 	case "window-verification":
 		return c.runWindowVerification(args[1:], out)
+	case "instance-preview-keys":
+		return c.runInstancePreviewKeys(args[1:], out)
 	case "help", "-h", "--help":
 		usage(out)
 		return nil
