@@ -94,6 +94,18 @@ func TestRescue__IsReadOnly(t *testing.T) {
 	if len(report.Failures) != 0 {
 		t.Fatalf("rescue could not read %v", report.Failures)
 	}
+	omitted := map[schema.GroupVersionResource]bool{}
+	for _, resource := range report.Omitted {
+		omitted[resource] = true
+	}
+	for _, resource := range []schema.GroupVersionResource{
+		{Version: "v1", Resource: "componentstatuses"},
+		{Version: "v1", Resource: "endpoints"},
+	} {
+		if !omitted[resource] {
+			t.Fatalf("rescue omitted = %v, want %s reported as omitted", report.Omitted, resource)
+		}
+	}
 	if !fetchedSomething(report.Views) {
 		t.Fatal("rescue returned no native objects")
 	}

@@ -55,16 +55,20 @@ type NativeReport struct {
 	Views []NativeView
 	// Failures are the resources or group versions that did not answer.
 	Failures []NativeFailure
+	// Omitted are the served resources the scan leaves out, so the caller can
+	// surface the omission instead of dropping them silently.
+	Omitted []schema.GroupVersionResource
 }
 
-// Native projects every listable resource the API server serves. Callers filter
-// the view; the rescue path itself never narrows the truth. A discovery that
-// answers only some groups still yields those groups' resources, and a resource
-// the server refuses to list is recorded as a failure instead of hiding the
-// resources that answered: a partial view with its gaps named is what a damaged
-// cluster can offer.
+// Native projects every listable resource the API server serves except the
+// deprecated core resources the scans leave out (v1 ComponentStatus and v1
+// Endpoints); the report names them in Omitted so the caller can surface the
+// omission. Callers filter the view. A discovery that answers only some groups
+// still yields those groups' resources, and a resource the server refuses to
+// list is recorded as a failure instead of hiding the resources that answered:
+// a partial view with its gaps named is what a damaged cluster can offer.
 func (r *Rescue) Native(ctx context.Context) (NativeReport, error) {
-	report := NativeReport{Views: make([]NativeView, 0)}
+	report := NativeReport{Views: make([]NativeView, 0), Omitted: make([]schema.GroupVersionResource, 0)}
 	lists, err := r.discovery.ServerPreferredResources()
 	if err != nil {
 		groups, partial := discovery.GroupDiscoveryFailedErrorGroups(err)
@@ -105,6 +109,10 @@ func (r *Rescue) Native(ctx context.Context) (NativeReport, error) {
 			gvr := schema.GroupVersionResource{
 				Group: groupVersion.Group, Version: groupVersion.Version, Resource: resource.Name,
 			}
+			if isDeprecatedCoreResource(groupVersion, resource) {
+				report.Omitted = append(report.Omitted, gvr)
+				continue
+			}
 			objects, err := r.read(ctx, gvr, resource.Namespaced, "")
 			if err != nil {
 				report.Failures = append(report.Failures, NativeFailure{Resource: gvr, Err: err})
@@ -113,6 +121,9 @@ func (r *Rescue) Native(ctx context.Context) (NativeReport, error) {
 			report.Views = append(report.Views, NativeView{Resource: gvr, Objects: objects})
 		}
 	}
+	sort.SliceStable(report.Omitted, func(left, right int) bool {
+		return report.Omitted[left].String() < report.Omitted[right].String()
+	})
 	return report, nil
 }
 

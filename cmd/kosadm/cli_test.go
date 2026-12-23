@@ -308,6 +308,87 @@ func TestRunRescue__printsNativeViewsWithoutWriting(t *testing.T) {
 	}
 }
 
+// TestRunRescue__reportsOmittedDeprecatedCoreResources pins the default rescue
+// output: deprecated v1 Endpoints and v1 ComponentStatus are not listed, each
+// is named as omitted with the flag that reads it, EndpointSlices are counted,
+// and the explicit --resource path still reads the omitted resources.
+func TestRunRescue__reportsOmittedDeprecatedCoreResources(t *testing.T) {
+	resources := []*metav1.APIResourceList{
+		{
+			GroupVersion: "v1",
+			APIResources: []metav1.APIResource{
+				{Name: "componentstatuses", Kind: "ComponentStatus", Verbs: []string{"list"}},
+				{Name: "endpoints", Kind: "Endpoints", Namespaced: true, Verbs: []string{"list"}},
+			},
+		},
+		{
+			GroupVersion: "discovery.k8s.io/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "endpointslices", Kind: "EndpointSlice", Namespaced: true, Verbs: []string{"list"}},
+			},
+		},
+	}
+	endpoints := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1", "kind": "Endpoints",
+		"metadata": map[string]any{"name": "web", "namespace": "shop"},
+	}}
+	componentStatus := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1", "kind": "ComponentStatus",
+		"metadata": map[string]any{"name": "scheduler"},
+	}}
+	endpointSlice := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+		"metadata": map[string]any{"name": "web", "namespace": "shop"},
+	}}
+	fakes := newCommandFakes(t, resources, map[schema.GroupVersionResource]string{
+		{Version: "v1", Resource: "componentstatuses"}:                         "ComponentStatusList",
+		{Version: "v1", Resource: "endpoints"}:                                 "EndpointsList",
+		{Group: "discovery.k8s.io", Version: "v1", Resource: "endpointslices"}: "EndpointSliceList",
+	}, endpoints, componentStatus, endpointSlice)
+	code, stdout, stderr := runCommand(t, fakes.command, "rescue")
+	if code != 0 {
+		t.Fatalf("rescue = %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "discovery.k8s.io/v1/endpointslices: 1 object(s)") {
+		t.Fatalf("stdout = %q, want the EndpointSlice count", stdout)
+	}
+	for _, want := range []string{
+		"v1/componentstatuses: omitted (deprecated); read with --resource v1/componentstatuses",
+		"v1/endpoints: omitted (deprecated); read with --resource v1/endpoints",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want %q", stdout, want)
+		}
+	}
+	if strings.Contains(stdout, "v1/endpoints: 1 object(s)") || strings.Contains(stdout, "v1/componentstatuses: 1 object(s)") {
+		t.Fatalf("stdout = %q, want the deprecated resources omitted from the counts", stdout)
+	}
+	listed := map[string]int{}
+	for _, action := range fakes.dynamic.Actions() {
+		if action.GetVerb() == "list" {
+			listed[action.GetResource().Resource]++
+		}
+	}
+	if listed["endpoints"] != 0 || listed["componentstatuses"] != 0 || listed["endpointslices"] != 1 {
+		t.Fatalf("list actions = %v, want only endpointslices listed", listed)
+	}
+
+	code, stdout, stderr = runCommand(t, fakes.command, "rescue", "--resource", "v1/endpoints")
+	if code != 0 {
+		t.Fatalf("rescue --resource v1/endpoints = %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "v1/endpoints: 1 object(s)") || !strings.Contains(stdout, "shop/web") {
+		t.Fatalf("stdout = %q, want the Endpoints object read explicitly", stdout)
+	}
+	code, stdout, stderr = runCommand(t, fakes.command, "rescue", "--resource", "v1/componentstatuses")
+	if code != 0 {
+		t.Fatalf("rescue --resource v1/componentstatuses = %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "v1/componentstatuses: 1 object(s)") || !strings.Contains(stdout, "scheduler") {
+		t.Fatalf("stdout = %q, want the ComponentStatus object read explicitly", stdout)
+	}
+}
+
 // TestRunStatus__reportsAnAbsentAndAnInstalledControlPlane pins the read-only
 // status command: a missing installation is reported, not failed, and an
 // installed one reports its workload, definitions and components.
