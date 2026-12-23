@@ -13,8 +13,8 @@ import (
 )
 
 // runRescue reads native resources without writing them (C-54). Without a
-// resource the command counts what every listable resource holds; with one it
-// prints that resource's objects.
+// resource the command counts every served resource except the deprecated core
+// ones it reports as omitted; with one it prints that resource's objects.
 func (c *cli) runRescue(args []string, out io.Writer) error {
 	set := flag.NewFlagSet("rescue", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
@@ -24,7 +24,7 @@ func (c *cli) runRescue(args []string, out io.Writer) error {
 		"namespace to read; empty reads every namespace, cluster-scoped resources ignore it")
 	var resources repeated
 	set.Var(&resources, "resource",
-		"resource to read as group/version/resource or version/resource; repeatable, empty counts every resource")
+		"resource to read as group/version/resource or version/resource; repeatable; empty counts every served resource except the omitted deprecated core ones")
 	if err := set.Parse(args); err != nil {
 		return exitError{message: err.Error(), code: 2}
 	}
@@ -72,17 +72,26 @@ func (c *cli) runRescue(args []string, out io.Writer) error {
 	return nil
 }
 
-// printNativeReport writes the resources that answered and, last, the ones the
-// server refused: a partial read is shown with its gaps instead of passing as a
-// clean count.
+// printNativeReport writes the resources that answered, the ones the overview
+// omitted, and the ones the server refused: a partial read is shown with its
+// gaps instead of passing as a clean count.
 func printNativeReport(out io.Writer, report install.NativeReport) {
 	printNativeViews(out, report.Views)
+	printNativeOmitted(out, report.Omitted)
 	if len(report.Failures) == 0 {
 		return
 	}
 	fmt.Fprintf(out, "Unreadable: %d resource(s)\n", len(report.Failures))
 	for _, failure := range report.Failures {
 		fmt.Fprintf(out, "  %s: %v\n", failureText(failure), failure.Err)
+	}
+}
+
+// printNativeOmitted names each resource the default overview left out, so the
+// omission is visible and the operator knows how to read it.
+func printNativeOmitted(out io.Writer, omitted []schema.GroupVersionResource) {
+	for _, resource := range omitted {
+		fmt.Fprintf(out, "%s: omitted (deprecated); read with --resource %s\n", resourceText(resource), resourceText(resource))
 	}
 }
 

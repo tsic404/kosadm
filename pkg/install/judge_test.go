@@ -521,6 +521,49 @@ func TestJudgement__namesTheChangedFieldsOfAViolation(t *testing.T) {
 	}
 }
 
+// TestJudgement__failsAKOSWriteToADeprecatedCoreResource pins the snapshot
+// trade-off: v1 Endpoints and v1 ComponentStatus are not snapshot objects, so a
+// violation on one reports no field diff, but the audit judgment still fails a
+// KOS-subject write to it (C-15). A cluster controller's write is not judged.
+func TestJudgement__failsAKOSWriteToADeprecatedCoreResource(t *testing.T) {
+	const (
+		installer  = "system:serviceaccount:kos-system:kos-installer"
+		controller = "system:kube-controller-manager"
+	)
+	judgement := Judgement{
+		Before:    snapshotOf(nil),
+		After:     snapshotOf(nil),
+		Namespace: "kos-system",
+	}
+	for _, object := range []v1beta1.ObjectRef{
+		{Kind: "Endpoints", Namespace: "kube-system", Name: "web"},
+		{Kind: "ComponentStatus", Name: "scheduler"},
+	} {
+		event := AuditEvent{Verb: "create", User: installer, Object: object}
+		verdict := violationFor(t, installer, judgement, event)
+		if verdict.Passed {
+			t.Fatalf("a KOS write to %s passed the window", object.Kind)
+		}
+		if len(verdict.Violations) != 1 {
+			t.Fatalf("violations = %+v, want one for %s", verdict.Violations, object.Kind)
+		}
+		violation := verdict.Violations[0]
+		if violation.Object != object || violation.Requester != installer {
+			t.Fatalf("violation = %+v, want %s by %q", violation, object, installer)
+		}
+		if len(violation.Fields) != 0 {
+			t.Fatalf("fields = %v, want none because the object is not in the snapshot", violation.Fields)
+		}
+
+		// A cluster controller writing the same object is outside the judged
+		// subjects: the window only judges KOS identities.
+		controllerEvent := AuditEvent{Verb: "create", User: controller, Object: object}
+		if verdict := violationFor(t, installer, judgement, controllerEvent); !verdict.Passed {
+			t.Fatalf("a controller write to %s failed: %+v", object.Kind, verdict.Violations)
+		}
+	}
+}
+
 // TestJudgement__reportsAnUnmeasuredWindowWhenTheScopeIsUnknown pins the
 // unmeasured outcome: an installation that cannot tell which extension classes
 // it installed has not measured the window, and an unmeasured window is never a

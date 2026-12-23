@@ -89,7 +89,7 @@ func (s *Snapshotter) Take(ctx context.Context) (*Snapshot, error) {
 			return nil, fmt.Errorf("parse discovered group version %q: %w", list.GroupVersion, err)
 		}
 		for _, resource := range list.APIResources {
-			if !listable(resource) {
+			if !listable(resource) || isDeprecatedCoreResource(groupVersion, resource) {
 				continue
 			}
 			items, err := s.list(ctx, groupVersion, resource)
@@ -148,6 +148,24 @@ func listable(resource metav1.APIResource) bool {
 		}
 	}
 	return false
+}
+
+// deprecatedCoreResources are the served core resources the scans leave out:
+// listing them makes the API server log a deprecation warning, and no install
+// path manages them as objects (v1 EndpointSlices replace v1 Endpoints).
+var deprecatedCoreResources = map[schema.GroupVersionResource]bool{
+	{Version: "v1", Resource: "componentstatuses"}: true,
+	{Version: "v1", Resource: "endpoints"}:         true,
+}
+
+// isDeprecatedCoreResource reports whether a discovered resource is one the
+// scans leave out.
+func isDeprecatedCoreResource(groupVersion schema.GroupVersion, resource metav1.APIResource) bool {
+	return deprecatedCoreResources[schema.GroupVersionResource{
+		Group:    groupVersion.Group,
+		Version:  groupVersion.Version,
+		Resource: resource.Name,
+	}]
 }
 
 // snapshotExcludedPaths are the fields the server rewrites on writes of its
