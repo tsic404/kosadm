@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/credential"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
@@ -105,6 +106,12 @@ func Render(plan Plan) ([]Document, error) {
 // control-plane cluster holds (C-54): its own namespace, the ServiceAccount the
 // workload runs as, the workload and its service. The credential to the managed
 // cluster is written by the install run, because only the run can mint it.
+//
+// The cluster also holds the control-plane identity's namespaced Role and
+// RoleBinding. The external form keeps the preview key ring in this cluster
+// (KOSD-C-140), so the replicas that run here need their own read grant; the
+// Role is the same narrowed one the in-cluster form renders, which never lets
+// the identity write the ring.
 func RenderControlPlane(plan Plan) ([]Document, error) {
 	plan, err := plan.Normalize()
 	if err != nil {
@@ -132,6 +139,16 @@ func RenderControlPlane(plan Plan) ([]Document, error) {
 		},
 	}
 	documents = append(documents, controlPlaneDocuments(plan, labels)...)
+	documents = append(documents,
+		Document{
+			GVR:    schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"},
+			Object: namespaceRole(plan, plan.Namespace, labels),
+		},
+		Document{
+			GVR:    schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
+			Object: namespaceRoleBinding(plan, plan.Namespace, labels),
+		},
+	)
 	return sortedDocuments(documents), nil
 }
 
@@ -432,24 +449,45 @@ func clusterRole(plan Plan, labels map[string]any) *unstructured.Unstructured {
 // cluster-scoped kinds, because a Role cannot, and it is bound only to the
 // control-plane identity.
 func namespaceRole(plan Plan, namespace string, labels map[string]any) *unstructured.Unstructured {
+	rules := []any{
+		rule([]string{""}, []string{
+			"configmaps", "endpoints", "events", "persistentvolumeclaims", "pods", "pods/log",
+			"services",
+		}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		// The terminal executor opens a session into one container through
+		// the exec subresource (ADR-043); that subresource needs its own
+		// grant, and a session only creates one (KOSD-C-90).
+		rule([]string{""}, []string{"pods/exec"}, []string{"create"}),
+		rule([]string{"apps"}, []string{"deployments", "statefulsets", "daemonsets", "replicasets"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		rule([]string{"batch"}, []string{"jobs", "cronjobs"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		rule([]string{"networking.k8s.io"}, []string{"ingresses"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		rule([]string{"policy"}, []string{"poddisruptionbudgets"}, []string{"get", "list", "watch"}),
+		rule([]string{""}, []string{"limitranges"}, []string{"get", "list", "watch"}),
+		rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"}, []string{"get", "list", "watch"}),
+	}
+	if namespace == plan.Namespace {
+		// The control-plane replicas read the installation's preview key ring
+		// and their own credentials, and write only the two named records they
+		// own here (KOSD-C-140, KOSD-C-14, KOSD-C-114). RBAC cannot restrict
+		// create by resource name, and create on any Secret would let a replica
+		// provision a missing key ring, so no create is granted: the installer
+		// pre-creates the two credential records and is the only provisioner
+		// of the ring.
+		rules = append(rules,
+			rule([]string{""}, []string{"secrets"}, []string{"get", "list", "watch"}),
+			namedRule([]string{""}, []string{"secrets"}, []string{"update", "patch"},
+				[]string{credential.CredentialSecret, credential.AttemptLedger}),
+		)
+	} else {
+		// The application reconciler renders every object of a declared
+		// namespace, Secrets included (KOSD-C-04).
+		rules = append(rules,
+			rule([]string{""}, []string{"secrets"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		)
+	}
 	return object("rbac.authorization.k8s.io/v1", "Role", ControlPlaneName, namespace, map[string]any{
 		"metadata": map[string]any{"labels": labels},
-		"rules": []any{
-			rule([]string{""}, []string{
-				"configmaps", "endpoints", "events", "persistentvolumeclaims", "pods", "pods/log",
-				"secrets", "services",
-			}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-			// The terminal executor opens a session into one container through
-			// the exec subresource (ADR-043); that subresource needs its own
-			// grant, and a session only creates one (KOSD-C-90).
-			rule([]string{""}, []string{"pods/exec"}, []string{"create"}),
-			rule([]string{"apps"}, []string{"deployments", "statefulsets", "daemonsets", "replicasets"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-			rule([]string{"batch"}, []string{"jobs", "cronjobs"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-			rule([]string{"networking.k8s.io"}, []string{"ingresses"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-			rule([]string{"policy"}, []string{"poddisruptionbudgets"}, []string{"get", "list", "watch"}),
-			rule([]string{""}, []string{"limitranges"}, []string{"get", "list", "watch"}),
-			rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"}, []string{"get", "list", "watch"}),
-		},
+		"rules":    rules,
 	})
 }
 
@@ -538,6 +576,7 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 	volumes := []any{}
 	args := []any{
 		"-packages", PackageDirectory,
+		"-namespace", plan.Namespace,
 		"-webhook-address", ReferenceAdmissionAddress,
 		"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":" + strconv.Itoa(ReferenceAdmissionPort),
 		"-audit-log", AuditLogPath,

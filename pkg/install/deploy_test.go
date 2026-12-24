@@ -23,17 +23,25 @@ import (
 func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 	plans := map[string]Plan{
 		"existing-cluster": {Mode: ModeExisting, Owner: "owner"},
-		"bootstrap":        {Mode: ModeBootstrap, Owner: "owner", Nodes: 1},
+		"non-default-namespace": {
+			Mode: ModeExisting, Owner: "owner", Namespace: "ops-system",
+		},
+		"bootstrap": {Mode: ModeBootstrap, Owner: "owner", Nodes: 1},
 		"external-control-plane": {
 			Mode: ModeExternal, Owner: "owner",
 			Managed: ManagedEndpoint{Server: "https://managed.example:6443", Authority: []byte("authority")},
 		},
 	}
 	for name, plan := range plans {
+		normalized, err := plan.Normalize()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
 		deployment := deploymentDocument(t, renderedControlPlane(t, plan))
 		container := controlPlaneContainer(t, deployment)
-		if !hasArgument(container, "-packages", PackageDirectory) {
-			t.Fatalf("%s: args = %v, want -packages %s", name, container["args"], PackageDirectory)
+		if !hasArgument(container, "-packages", PackageDirectory) ||
+			!hasArgument(container, "-namespace", normalized.Namespace) {
+			t.Fatalf("%s: args = %v, want -packages %s and -namespace %s", name, container["args"], PackageDirectory, normalized.Namespace)
 		}
 		mounts, _ := container["volumeMounts"].([]any)
 		if !hasPackageMount(mounts) {

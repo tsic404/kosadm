@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/tsic404/kos-settings v0.0.0-20261204073208-675753f7f3f8
-	github.com/tsic404/kosd v0.0.0-20261221014221-b2dc983e718b
+	github.com/tsic404/kosd v0.0.0-20261223100300-167bd042370b
 	k8s.io/api v0.37.2
 	k8s.io/apiextensions-apiserver v0.37.1
 	k8s.io/apimachinery v0.37.2

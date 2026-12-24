@@ -641,6 +641,139 @@ func TestUpgradeWritesTheExternalFormsControlPlaneToItsOwnCluster(t *testing.T) 
 	}
 }
 
+// TestUpgrade__targetsOneControlPlaneReplicaForEveryInstallFormAndNodeCount
+// pins ADM-TC-93's T on what an upgrade sends from an installed topology:
+// each case installs on its own registered and read-back node topology, then
+// upgrades from that state, asserts the upgrade plan reports one replica and
+// the control-plane Deployment it writes asks for exactly one; the external
+// form holds no control-plane workload in the managed cluster before or after
+// the upgrade and writes none there.
+func TestUpgrade__targetsOneControlPlaneReplicaForEveryInstallFormAndNodeCount(t *testing.T) {
+	for _, testCase := range controlPlaneReplicaTopologies() {
+		t.Run(testCase.name, func(t *testing.T) {
+			plan := testCase.plan
+			fixture, runner, managedNodes, carrierNodes := newTopologyInstallFixture(t, testCase)
+			var installed Result
+			var err error
+			switch plan.Mode {
+			case ModeExisting:
+				installed, err = runner.Install(context.Background())
+			case ModeBootstrap:
+				installed, err = runner.Bootstrap(context.Background())
+			case ModeExternal:
+				installed, err = runner.InstallExternal(context.Background())
+			}
+			if err != nil || !installed.Completed {
+				t.Fatalf("install before upgrade = %+v, %v", installed, err)
+			}
+			if testCase.external {
+				assertNoControlPlaneDeployment(t, fixture.dynamic, plan.Namespace, "install")
+			}
+
+			order := &writeOrder{}
+			definitions := newDefinitionServer(order, servedDefinitions())
+			upgradePlan := plan
+			upgradePlan.Image = upgradeImage
+			config := UpgradeConfig{
+				Plan:          upgradePlan,
+				APIExtensions: definitions.client,
+				Definitions:   definitionSource(releaseDefinitions()),
+				Dynamic:       fixture.dynamic,
+				Poll:          time.Millisecond,
+				Wait:          time.Second,
+			}
+			if testCase.external {
+				config.ControlPlaneCluster = fixture.controlPlane
+			}
+			assertNodeTopology(t, "upgrade entry", "managed", dynamicNodeNames(t, config.Dynamic), managedNodes)
+			if testCase.external {
+				assertNodeTopology(t, "upgrade entry", "carrier", dynamicNodeNames(t, config.ControlPlaneCluster.Dynamic), carrierNodes)
+			}
+			if got := config.Plan.Commitment().Replicas; got != 1 {
+				t.Fatalf("upgrade plan commitment replicas = %d, want 1", got)
+			}
+
+			managedWrites := recordDeploymentTargets(config.Dynamic.(*dynamicfake.FakeDynamicClient))
+			var carrierWrites *[]*unstructured.Unstructured
+			if config.ControlPlaneCluster != nil {
+				carrierWrites = recordDeploymentTargets(config.ControlPlaneCluster.Dynamic.(*dynamicfake.FakeDynamicClient))
+			}
+
+			if _, err := Upgrade(context.Background(), config); err != nil {
+				t.Fatalf("upgrade: %v", err)
+			}
+
+			if testCase.external {
+				assertNoControlPlaneDeployment(t, config.Dynamic, upgradePlan.Namespace, "upgrade")
+				if len(*managedWrites) != 0 {
+					t.Fatalf("managed cluster received %d Deployment writes, want 0", len(*managedWrites))
+				}
+				targets := controlPlaneDeploymentTargets(*carrierWrites)
+				if len(targets) != 1 {
+					t.Fatalf("control-plane cluster received %d control-plane Deployment writes, want 1", len(targets))
+				}
+				if got := deploymentReplicas(t, targets[0]); got != 1 {
+					t.Fatalf("upgrade wrote control-plane replicas = %d, want 1", got)
+				}
+				if got := deploymentReplicas(t, installedControlPlaneDeployment(t, config.ControlPlaneCluster.Dynamic, upgradePlan.Namespace)); got != 1 {
+					t.Fatalf("stored control-plane replicas = %d, want 1", got)
+				}
+				return
+			}
+
+			targets := controlPlaneDeploymentTargets(*managedWrites)
+			if len(targets) != 1 {
+				t.Fatalf("managed cluster received %d control-plane Deployment writes, want 1", len(targets))
+			}
+			if got := deploymentReplicas(t, targets[0]); got != 1 {
+				t.Fatalf("upgrade wrote control-plane replicas = %d, want 1", got)
+			}
+			if got := deploymentReplicas(t, installedControlPlaneDeployment(t, config.Dynamic, upgradePlan.Namespace)); got != 1 {
+				t.Fatalf("stored control-plane replicas = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// recordDeploymentTargets captures every Deployment object an upgrade writes,
+// so a case can judge the target sent rather than only the stored result.
+func recordDeploymentTargets(client *dynamicfake.FakeDynamicClient) *[]*unstructured.Unstructured {
+	writes := &[]*unstructured.Unstructured{}
+	capture := func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Resource != "deployments" {
+			return false, nil, nil
+		}
+		var object runtime.Object
+		switch typed := action.(type) {
+		case k8stesting.CreateAction:
+			object = typed.GetObject()
+		case k8stesting.UpdateAction:
+			object = typed.GetObject()
+		default:
+			return false, nil, nil
+		}
+		if deployment, ok := object.(*unstructured.Unstructured); ok {
+			*writes = append(*writes, deployment.DeepCopy())
+		}
+		return false, nil, nil
+	}
+	client.PrependReactor("create", "deployments", capture)
+	client.PrependReactor("update", "deployments", capture)
+	return writes
+}
+
+// controlPlaneDeploymentTargets keeps the captured writes for the control-plane
+// Deployment, ignoring the other workloads a release renders.
+func controlPlaneDeploymentTargets(writes []*unstructured.Unstructured) []*unstructured.Unstructured {
+	targets := make([]*unstructured.Unstructured, 0)
+	for _, deployment := range writes {
+		if deployment.GetName() == ControlPlaneName {
+			targets = append(targets, deployment)
+		}
+	}
+	return targets
+}
+
 // namespaceOf is where one rendered resource lives: a cluster-scoped resource
 // takes no namespace.
 func namespaceOf(gvr schema.GroupVersionResource, namespace string) string {
