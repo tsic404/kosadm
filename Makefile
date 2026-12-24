@@ -19,7 +19,7 @@ ENVTEST_STAMP := $(ENVTEST_ASSETS)/.version
 # the post-unpack check read this same list, so a partial unpack stays unusable.
 ENVTEST_BINARIES := kube-apiserver etcd
 
-.PHONY: all build fmt-check vet lint test coverage integration envtest-version envtest-assets clean
+.PHONY: all build fmt-check vet lint test race coverage integration envtest-version envtest-assets clean
 
 all: build lint test
 
@@ -41,6 +41,11 @@ lint: fmt-check vet
 # only under `integration`, so a CI run does not execute them twice.
 test:
 	$(GO) test -p 1 ./pkg/... ./cmd/...
+
+# race runs the release-pair package with the race detector enabled; it is the
+# whole-package evidence for the concurrency cases in ADM-TC-136.
+race:
+	$(GO) test -race ./pkg/releasepair -count=1
 
 # coverage runs the unit suites once and gates the statement ratio. It is the
 # same entry point a reviewer and CI use, so the number cannot drift.

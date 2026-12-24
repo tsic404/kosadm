@@ -223,6 +223,48 @@ func TestRunStatusJSON__failsWithoutJSONOnApprovalReadErrors(t *testing.T) {
 	}
 }
 
+// TestRunStatusJSON__ignoresAnExternalCapabilityIndexFile pins ADM-C-73: a
+// same-named JSON file in the working directory cannot add a digest to the
+// verdict; the embedded index remains the only source.
+func TestRunStatusJSON__ignoresAnExternalCapabilityIndexFile(t *testing.T) {
+	unregistered := "sha256:" + strings.Repeat("e", 64)
+	directory := t.TempDir()
+	external := []byte(`[{"digest":"` + unregistered + `","shared-class-delete-approvals/v1":true}]`)
+	if err := os.WriteFile(filepath.Join(directory, "capability_index.json"), external, 0o600); err != nil {
+		t.Fatalf("write external index: %v", err)
+	}
+	t.Chdir(directory)
+	t.Setenv("KOSADM_CAPABILITY_INDEX", filepath.Join(directory, "capability_index.json"))
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: install.ControlPlaneName, Namespace: install.DefaultNamespace},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: install.ControlPlaneName, Image: "ghcr.io/a@" + unregistered,
+		}}}}},
+	}
+	ledgerData, err := approval.LedgerData(approval.Ledger{
+		LastAcceptedRevision: "0", Entries: []approval.Entry{}, States: map[string]string{}, Bindings: []approval.Binding{},
+	})
+	if err != nil {
+		t.Fatalf("render ledger: %v", err)
+	}
+	ledgerData[install.ControllerRuntimeConfigKey] = "[]"
+	fakes := approvalStatusFakes(t, deployment, ledgerData)
+	code, stdout, stderr := runCommand(t, fakes.command, "status", "--output", "json")
+	if code != 0 {
+		t.Fatalf("status = %d, stderr %q", code, stderr)
+	}
+	var response approvalStatusResponse
+	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+		t.Fatalf("decode status JSON %q: %v", stdout, err)
+	}
+	got := response.Installation.SharedClassDeleteApprovals
+	if got.State != install.ApprovalStateInvalid || got.ControllerImageDigest != unregistered ||
+		got.ControllerSupport != install.ControllerUnknown || got.LastAcceptedRevision != nil ||
+		len(got.Entries) != 0 || len(got.ApprovalDiagnostics) != 0 {
+		t.Fatalf("status = %+v, want invalid with unknown support from the embedded index", got)
+	}
+}
+
 func TestRunInstallApprovals__refusesPreflightFailuresBeforeAnyWrite(t *testing.T) {
 	dir := t.TempDir()
 	invalid := filepath.Join(dir, "invalid.json")
