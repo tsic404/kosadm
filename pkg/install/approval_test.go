@@ -247,6 +247,55 @@ func TestCapabilityIndexParsing__mapsSupportedUnsupportedAndUnknownDigests(t *te
 	}
 }
 
+func TestCapabilityIndexParsing__countsRecordsAndExportsTheEmbeddedBytes(t *testing.T) {
+	supported := digestOf("a")
+	conflicting := digestOf("c")
+	index := ParseCapabilityIndex(capabilitiesJSON(t,
+		capabilityRecord(supported, true),
+		capabilityRecord(supported, true),
+		capabilityRecord(conflicting, true),
+		capabilityRecord(conflicting, false),
+	))
+	if !index.Valid() {
+		t.Fatal("valid index reported invalid")
+	}
+	if got := index.RecordCount(supported); got != 2 {
+		t.Fatalf("supported record count = %d, want 2", got)
+	}
+	if got := index.RecordCount(conflicting); got != 2 {
+		t.Fatalf("conflicting record count = %d, want 2", got)
+	}
+	if got := index.RecordCount(digestOf("d")); got != 0 {
+		t.Fatalf("missing record count = %d, want 0", got)
+	}
+	if (CapabilityIndex{}).Valid() {
+		t.Fatal("zero index reported valid")
+	}
+	if ParseCapabilityIndex([]byte(`[{"digest":`)).Valid() {
+		t.Fatal("malformed index reported valid")
+	}
+
+	onDisk, err := os.ReadFile("capability_index.json")
+	if err != nil {
+		t.Fatalf("read embedded index file: %v", err)
+	}
+	document, err := EmbeddedCapabilityIndexDocument()
+	if err != nil {
+		t.Fatalf("export embedded index: %v", err)
+	}
+	if !reflect.DeepEqual(document, onDisk) {
+		t.Fatalf("exported bytes differ from the embedded file:\n got %q\nwant %q", document, onDisk)
+	}
+	document[0] = 'x'
+	again, err := EmbeddedCapabilityIndexDocument()
+	if err != nil {
+		t.Fatalf("export embedded index again: %v", err)
+	}
+	if again[0] != onDisk[0] {
+		t.Fatal("mutating the exported document changed the embedded constant")
+	}
+}
+
 func TestDeploymentImageDigest__readsOnlyTheFixedControlPlaneContainerDigest(t *testing.T) {
 	mainDigest := digestOf("a")
 	sidecarDigest := digestOf("b")
@@ -942,6 +991,104 @@ func TestPreflightSharedClassDeleteApprovals__checksUpgradeTargetCapabilityIndep
 			t.Fatalf("argument = %q, want revision 1 empty list", got.ApprovalArgument)
 		}
 	})
+}
+
+// TestPreflightSharedClassDeleteApprovals__cleanInstallDoesNotAdmitUnregisteredDigest
+// pins ADM-C-73: a clean install with an unregistered digest continues through
+// the existing preflight for omitted approvals, an explicit empty list and a
+// non-empty list; status afterwards keeps the digest and reports unknown and
+// invalid rather than granting capability.
+func TestPreflightSharedClassDeleteApprovals__cleanInstallDoesNotAdmitUnregisteredDigest(t *testing.T) {
+	known := digestOf("a")
+	unregistered := digestOf("e")
+	index := ParseCapabilityIndex(capabilitiesJSON(t, capabilityRecord(known, true)))
+	entry := approvalEntry("shop", "demo-widgets", "widgets", "widgets", unregistered)
+	explicitFile := filepath.Join(t.TempDir(), "explicit.json")
+	encoded, err := json.Marshal([]approval.Entry{entry})
+	if err != nil {
+		t.Fatalf("encode entries: %v", err)
+	}
+	if err := os.WriteFile(explicitFile, encoded, 0o600); err != nil {
+		t.Fatalf("write explicit approvals: %v", err)
+	}
+	emptyFile := filepath.Join(t.TempDir(), "empty.json")
+	if err := os.WriteFile(emptyFile, []byte("[]"), 0o600); err != nil {
+		t.Fatalf("write empty approvals: %v", err)
+	}
+	canonicalEntries, err := approval.CanonicalInput(approval.Input{Revision: "1", Entries: []approval.Entry{entry}})
+	if err != nil {
+		t.Fatalf("canonical non-empty approvals: %v", err)
+	}
+	plan := Plan{
+		Mode: ModeExisting, Namespace: DefaultNamespace, Owner: "owner",
+		Image: "ghcr.io/a@" + unregistered, Applications: []string{"shop"},
+	}
+	cases := []struct {
+		name         string
+		explicit     bool
+		file         string
+		wantPresent  bool
+		wantArgument string
+	}{
+		{"omitted", false, "", false, ""},
+		{"explicit empty", true, emptyFile, true, `{"revision":"1","entries":[]}`},
+		{"explicit entries", true, explicitFile, true, canonicalEntries},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			kube, dynamic := approvalClients(t, nil, nil)
+			got, status, err := PreflightSharedClassDeleteApprovals(context.Background(), kube, dynamic, plan, testCase.explicit, testCase.file, false, index)
+			if err != nil {
+				t.Fatalf("clean install with unregistered digest was refused: %v", err)
+			}
+			if status.State != ApprovalStateLegacyUninitialized || got.ApprovalLedgerInit == nil ||
+				got.ApprovalLedgerInit.LastAcceptedRevision != "0" || len(got.ApprovalLedgerInit.Entries) != 0 {
+				t.Fatalf("plan = %+v, status = %+v, want a clean install that initializes an empty revision 0 ledger", got, status)
+			}
+			args := installerDeploymentArgs(t, got)
+			value, present := approvalArgumentFromArgs(args)
+			if present != testCase.wantPresent {
+				t.Fatalf("rendered args = %v, approval parameter present = %v, want %v", args, present, testCase.wantPresent)
+			}
+			if present && value != testCase.wantArgument {
+				t.Fatalf("rendered approval parameter = %q, want %q", value, testCase.wantArgument)
+			}
+			if got.ApprovalArgument != testCase.wantArgument {
+				t.Fatalf("plan approval argument = %q, want %q", got.ApprovalArgument, testCase.wantArgument)
+			}
+			parameterCount := 0
+			for _, arg := range args {
+				if strings.HasPrefix(arg, "-shared-class-delete-approvals=") {
+					parameterCount++
+				}
+				if strings.Contains(arg, explicitFile) || strings.Contains(arg, emptyFile) {
+					t.Fatalf("rendered args leaked the local approval file path: %v", args)
+				}
+			}
+			expectedParameters := 0
+			if testCase.wantPresent {
+				expectedParameters = 1
+			}
+			if parameterCount != expectedParameters {
+				t.Fatalf("approval parameter count = %d, want %d (args %v)", parameterCount, expectedParameters, args)
+			}
+			registration := renderedRegistrationData(t, got)
+			initialLedger, ledgerPresent, err := approval.ParseLedger(registration)
+			if err != nil || !ledgerPresent || initialLedger.LastAcceptedRevision != "0" || len(initialLedger.Entries) != 0 {
+				t.Fatalf("rendered registration ledger = %+v (present %v, err %v), want an initialized empty revision 0 ledger", initialLedger, ledgerPresent, err)
+			}
+			deployedKube, deployedDynamic := approvalClients(t, approvalDeployment("ghcr.io/a@"+unregistered), registration)
+			after, err := ReadInstallationStatus(context.Background(), deployedKube, deployedDynamic, DefaultNamespace, index)
+			if err != nil {
+				t.Fatalf("read status after install: %v", err)
+			}
+			if after.State != ApprovalStateInvalid || after.ControllerImageDigest != unregistered ||
+				after.ControllerSupport != ControllerUnknown || after.LastAcceptedRevision != nil ||
+				len(after.Entries) != 0 || len(after.ApprovalDiagnostics) != 0 {
+				t.Fatalf("status after install = %+v, want invalid with the digest retained and unknown support", after)
+			}
+		})
+	}
 }
 
 func TestInitializeApprovalLedger__writesRevisionZeroOnceAndReadsBackUncertainWrites(t *testing.T) {

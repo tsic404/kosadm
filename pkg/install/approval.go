@@ -44,6 +44,10 @@ const (
 	PlatformUpgradeImageRequired       = "PlatformUpgradeImageRequired"
 	PlatformUpgradeImageInvalid        = "PlatformUpgradeImageInvalid"
 	PlatformUpgradeImageDigestRequired = "PlatformUpgradeImageDigestRequired"
+
+	// CapabilityIndexUnavailable is the ADM-C-73 code for an embedded index
+	// that is missing or does not parse completely.
+	CapabilityIndexUnavailable = "CapabilityIndexUnavailable"
 )
 
 // SharedClassDeleteApprovalsStatus is the fixed installation approval object
@@ -72,12 +76,13 @@ type CapabilityIndex struct {
 	valid     bool
 	values    map[string]bool
 	conflicts map[string]bool
+	counts    map[string]int
 }
 
 // ParseCapabilityIndex parses one UTF-8 JSON capability index. A malformed
 // index yields an index whose every lookup is unknown.
 func ParseCapabilityIndex(data []byte) CapabilityIndex {
-	index := CapabilityIndex{values: map[string]bool{}, conflicts: map[string]bool{}}
+	index := CapabilityIndex{values: map[string]bool{}, conflicts: map[string]bool{}, counts: map[string]int{}}
 	if !utf8.Valid(data) {
 		return index
 	}
@@ -87,16 +92,17 @@ func ParseCapabilityIndex(data []byte) CapabilityIndex {
 	}
 	for _, record := range raw {
 		if record == nil {
-			return CapabilityIndex{values: map[string]bool{}, conflicts: map[string]bool{}}
+			return CapabilityIndex{values: map[string]bool{}, conflicts: map[string]bool{}, counts: map[string]int{}}
 		}
 		digest, ok := record["digest"].(string)
 		if !ok || !validDigestText(digest) {
-			return CapabilityIndex{values: map[string]bool{}, conflicts: map[string]bool{}}
+			return CapabilityIndex{values: map[string]bool{}, conflicts: map[string]bool{}, counts: map[string]int{}}
 		}
 		value, ok := record[CapabilitySharedClassDelete].(bool)
 		if !ok {
-			return CapabilityIndex{values: map[string]bool{}, conflicts: map[string]bool{}}
+			return CapabilityIndex{values: map[string]bool{}, conflicts: map[string]bool{}, counts: map[string]int{}}
 		}
+		index.counts[digest]++
 		if existing, seen := index.values[digest]; seen {
 			if existing != value {
 				index.conflicts[digest] = true
@@ -112,6 +118,29 @@ func ParseCapabilityIndex(data []byte) CapabilityIndex {
 // EmbeddedCapabilityIndex parses the read-only index embedded in kosadm.
 func EmbeddedCapabilityIndex() CapabilityIndex {
 	return ParseCapabilityIndex(embeddedCapabilityIndex)
+}
+
+// EmbeddedCapabilityIndexDocument returns the raw embedded index bytes when
+// they parse as a complete ADM-C-71 capability index (ADM-C-73). The caller
+// gets a copy so the embedded constant cannot be changed in place.
+func EmbeddedCapabilityIndexDocument() ([]byte, error) {
+	if len(embeddedCapabilityIndex) == 0 || !EmbeddedCapabilityIndex().Valid() {
+		return nil, fmt.Errorf("the embedded capability index is missing or unparseable")
+	}
+	document := make([]byte, len(embeddedCapabilityIndex))
+	copy(document, embeddedCapabilityIndex)
+	return document, nil
+}
+
+// Valid reports whether the document parsed as a complete capability index.
+func (i CapabilityIndex) Valid() bool {
+	return i.valid
+}
+
+// RecordCount returns how many records name digest. Formal pair verification
+// requires exactly one true record for the target digest (ADM-C-74).
+func (i CapabilityIndex) RecordCount(digest string) int {
+	return i.counts[digest]
 }
 
 // Support returns supported, unsupported or unknown for one digest.

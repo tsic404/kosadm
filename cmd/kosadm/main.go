@@ -39,6 +39,8 @@ Usage:
   kosadm uninstall [flags]   remove an installation and print the leftover manifest
   kosadm rescue    [flags]   read native resources without writing them
   kosadm status    [flags]   report the installation and its components
+  kosadm capability-index --output json
+                             print the embedded control-plane capability index
   kosadm help                print this text
 
 The upgrade forms are described by: kosadm upgrade help
@@ -90,6 +92,8 @@ func (c *cli) run(args []string, out io.Writer) error {
 		return c.runRescue(args[1:], out)
 	case "status":
 		return c.runStatus(args[1:], out)
+	case "capability-index":
+		return c.runCapabilityIndex(args[1:], out)
 	case "help", "-h", "--help":
 		usage(out)
 		return nil

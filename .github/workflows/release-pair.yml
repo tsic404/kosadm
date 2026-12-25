@@ -1,0 +1,189 @@
+name: Release pair
+
+# Official releases are fixed CLI—control-plane pairs (ADM-C-74), not binaries
+# built from an arbitrary main commit: each new control-plane digest needs a
+# CLI whose embedded index names it. `publish` builds, uploads and verifies a
+# candidate from the dispatched main commit; after pre-promotion acceptance,
+# `promote` registers the accepted fixed digest on github.com/tsic404/kos
+# refs/heads/release-pairs. The ledger credential is the cross-repository
+# KOS_LEDGER_TOKEN secret; GITHUB_TOKEN is scoped to this kosadm repository.
+#
+# The evidence input is the raw JSON document documented in docs/release.md.
+# The ref update is a non-force fast-forward; protection of
+# github.com/tsic404/kos refs/heads/release-pairs must allow the approved
+# publishing identity, otherwise the job stops after reading the branch back
+# instead of forcing the update.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'publish builds a candidate; promote registers an accepted digest'
+        required: true
+        default: publish
+        type: choice
+        options:
+          - publish
+          - promote
+      release_id:
+        description: 'Release identifier (letters, digits, ".", "_", "-")'
+        required: true
+        type: string
+      control_plane_image:
+        description: 'Digest-pinned control-plane image, e.g. ghcr.io/tsic404/kos-control-plane@sha256:...'
+        required: true
+        type: string
+      evidence:
+        description: 'Platform capability evidence JSON (see docs/release.md)'
+        required: true
+        type: string
+      migration_source_commit:
+        description: 'Fixed pre-flow kosadm commit (full 40-hex) whose embedded index is migrated on an empty ledger'
+        required: false
+        default: ''
+        type: string
+      migration_index_sha256:
+        description: 'SHA-256 (64 lowercase hex) of pkg/install/capability_index.json at that commit'
+        required: false
+        default: ''
+        type: string
+      candidate_digest:
+        description: 'Accepted candidate manifest digest, required for promote'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pair-${{ github.repository }}-${{ inputs.release_id }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and verify candidate pair
+    if: github.ref == 'refs/heads/main' && inputs.action == 'publish'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check the source commit
+        run: make build && make lint
+
+      - name: Write evidence file
+        env:
+          EVIDENCE: ${{ inputs.evidence }}
+        run: printf '%s' "$EVIDENCE" > "$RUNNER_TEMP/evidence.json"
+
+      - name: Build, upload and read back the candidate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KOS_LEDGER_TOKEN: ${{ secrets.KOS_LEDGER_TOKEN }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          CONTROL_PLANE_IMAGE: ${{ inputs.control_plane_image }}
+          MIGRATION_SOURCE_COMMIT: ${{ inputs.migration_source_commit }}
+          MIGRATION_INDEX_SHA256: ${{ inputs.migration_index_sha256 }}
+        run: |
+          go run ./cmd/releasepair publish \
+            --release-id "$RELEASE_ID" \
+            --control-plane-image "$CONTROL_PLANE_IMAGE" \
+            --evidence "$RUNNER_TEMP/evidence.json" \
+            --migration-source-commit "$MIGRATION_SOURCE_COMMIT" \
+            --migration-index-sha256 "$MIGRATION_INDEX_SHA256" \
+            --source "$GITHUB_WORKSPACE" \
+            --output "$RUNNER_TEMP/summary.json"
+
+      - name: Summarize candidate
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/summary.json" ]; then
+            {
+              echo "### Candidate pair"
+              echo ""
+              echo '```json'
+              cat "$RUNNER_TEMP/summary.json"
+              echo '```'
+              echo ""
+              echo "Complete pre-promotion acceptance before dispatching \`promote\` with this candidate digest."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload candidate summary
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-pair-candidate-${{ inputs.release_id }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/summary.json
+
+  promote:
+    name: Register accepted pair
+    if: github.ref == 'refs/heads/main' && inputs.action == 'promote'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Write evidence file
+        env:
+          EVIDENCE: ${{ inputs.evidence }}
+        run: printf '%s' "$EVIDENCE" > "$RUNNER_TEMP/evidence.json"
+
+      - name: Verify and register the accepted candidate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KOS_LEDGER_TOKEN: ${{ secrets.KOS_LEDGER_TOKEN }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          CONTROL_PLANE_IMAGE: ${{ inputs.control_plane_image }}
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
+          MIGRATION_SOURCE_COMMIT: ${{ inputs.migration_source_commit }}
+          MIGRATION_INDEX_SHA256: ${{ inputs.migration_index_sha256 }}
+        run: |
+          go run ./cmd/releasepair promote \
+            --release-id "$RELEASE_ID" \
+            --control-plane-image "$CONTROL_PLANE_IMAGE" \
+            --candidate-digest "$CANDIDATE_DIGEST" \
+            --evidence "$RUNNER_TEMP/evidence.json" \
+            --migration-source-commit "$MIGRATION_SOURCE_COMMIT" \
+            --migration-index-sha256 "$MIGRATION_INDEX_SHA256" \
+            --source "$GITHUB_WORKSPACE" \
+            --output "$RUNNER_TEMP/summary.json"
+
+      - name: Summarize registration
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/summary.json" ]; then
+            {
+              echo "### Registered pair"
+              echo ""
+              echo '```json'
+              cat "$RUNNER_TEMP/summary.json"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload registration summary
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-pair-promote-${{ inputs.release_id }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/summary.json
