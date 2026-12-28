@@ -26,17 +26,21 @@ type cli struct {
 	// capabilityIndex resolves the control-plane capability index the command
 	// verifies an upgrade target against; nil reads the embedded index.
 	capabilityIndex func() install.CapabilityIndex
+	// capabilityDocument resolves the raw embedded capability index bytes
+	// capability-index writes; nil reads the embedded document.
+	capabilityDocument func() ([]byte, error)
 }
 
 // newCLI wires the production functions.
 func newCLI() *cli {
 	return &cli{
-		loadConfig:      loadConfig,
-		newClients:      newClients,
-		definitions:     definitions,
-		awaitCluster:    awaitCluster,
-		openAccounts:    openAccounts,
-		capabilityIndex: install.EmbeddedCapabilityIndex,
+		loadConfig:         loadConfig,
+		newClients:         newClients,
+		definitions:        definitions,
+		awaitCluster:       awaitCluster,
+		openAccounts:       openAccounts,
+		capabilityIndex:    install.EmbeddedCapabilityIndex,
+		capabilityDocument: install.EmbeddedCapabilityIndexDocument,
 	}
 }
 

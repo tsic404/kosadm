@@ -1,0 +1,146 @@
+name: Release docs migration
+
+# ADM-C-75: the one-time protected docs/entry migration is deliberately
+# separate from the release-pair publish job. It is workflow_dispatch only,
+# uses the protected release-docs-migration environment, verifies the
+# credential-free reader formal check evidence against the official ledger
+# without any docs token, and updates only
+# docs/release.md (removing the old hack/release.sh --finalize entry and its
+# registration-rebuild guidance). It never receives the ledger write
+# credential and never treats the read-only GITHUB_TOKEN as a contents write
+# credential: the commit and push use KOSADM_DOCS_TOKEN, a minimal
+# contents:write credential.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: 'Release identifier whose formal reader check evidence is being migrated'
+        required: true
+        type: string
+      formal_evidence:
+        description: 'Reader formal check evidence JSON (releaseId, controlPlaneImage, manifestDigest and ledgerCommit)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-docs-migration-${{ github.repository }}-${{ inputs.release_id }}
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    name: Authorize maintainer and verify formal evidence without docs token
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve maintainer identity
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_MAINTAINERS: ${{ vars.RELEASE_MAINTAINERS }}
+        run: go run ./cmd/releasepair authorize-actor --source-ref main
+
+      - name: Verify formal evidence binding without credentials
+        env:
+          GITHUB_API_URL: ${{ github.api_url }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          FORMAL_EVIDENCE: ${{ inputs.formal_evidence }}
+        run: |
+          printf '%s' "$FORMAL_EVIDENCE" > "$RUNNER_TEMP/formal-evidence.json"
+          go run ./cmd/releasepair verify-formal-evidence \
+            --release-id "$RELEASE_ID" \
+            --formal-evidence "$RUNNER_TEMP/formal-evidence.json" \
+            --local-platform linux/amd64
+
+  migrate-docs:
+    name: Migrate release guide and remove old finalize entry
+    needs: authorize
+    runs-on: ubuntu-latest
+    environment: release-docs-migration
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Write formal check evidence
+        env:
+          FORMAL_EVIDENCE: ${{ inputs.formal_evidence }}
+        run: printf '%s' "$FORMAL_EVIDENCE" > "$RUNNER_TEMP/formal-evidence.json"
+
+      - name: Migrate release guide
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KOSADM_DOCS_TOKEN: ${{ secrets.KOSADM_DOCS_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_MAINTAINERS: ${{ vars.RELEASE_MAINTAINERS }}
+          RELEASE_ENVIRONMENT: release-docs-migration
+          RELEASE_ENVIRONMENT_APPROVED: "true"
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          go run ./cmd/releasepair migrate \
+            --release-id "$RELEASE_ID" \
+            --formal-evidence "$RUNNER_TEMP/formal-evidence.json" \
+            --docs-path docs/release.md \
+            --local-platform linux/amd64 \
+            --output "$RUNNER_TEMP/migrate-summary.json"
+
+      - name: Commit and push only docs/release.md
+        env:
+          KOSADM_DOCS_TOKEN: ${{ secrets.KOSADM_DOCS_TOKEN }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/release.md
+          git commit -m "docs: migrate release guide for $RELEASE_ID" -- docs/release.md
+          git push "https://x-access-token:$KOSADM_DOCS_TOKEN@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+
+      - name: Summarize migration
+        if: always()
+        run: |
+          {
+            echo "### Release docs migration summary"
+            echo ""
+            echo '```json'
+            cat "$RUNNER_TEMP/migrate-summary.json" 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload migration and formal evidence
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-docs-migration-${{ inputs.release_id }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/migrate-summary.json
+            ${{ runner.temp }}/formal-evidence.json
