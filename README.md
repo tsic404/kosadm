@@ -17,6 +17,9 @@ KOS 平台项目：管理 CLI — 安装、引导、升级、卸载、救援、�
   一键清空。
 - `rescue` 只读原生资源，不写对象、不启动调和；`status` 只读报告安装命名空间、控制面副本、
   对象定义与组件就绪状态。
+- `capability-index` 只读导出内嵌能力索引的原始字节，不访问集群、安装参数或网络；正式发行
+  通过 `ghcr.io/tsic404/kosadm` 的固定 CLI—控制面配对与 `github.com/tsic404/kos` 的
+  `refs/heads/release-pairs` 登记记录交付。
 - 控制面数据库是节点本地文件，安装把控制面固定到持有该文件的节点；落到别的节点会新建空库，
   首个 Owner 因此无法登录。
 
@@ -28,8 +31,12 @@ KOS 平台项目：管理 CLI — 安装、引导、升级、卸载、救援、�
 go build -o kosadm ./cmd/kosadm
 ```
 
-本仓没有 release 制品；安装需要实际可拉取的控制面与节点代理镜像，默认引用
-`ghcr.io/tsic404/kos-control-plane:v0.1.0` 与 `ghcr.io/tsic404/kos-node:v0.1.0` 需由发布方提供。
+正式发布的 CLI 与固定控制面镜像以一份可匿名下载、按摘要固定的 OCI 配对交付，并按
+`github.com/tsic404/kos` 的 `refs/heads/release-pairs` 权威记录核对；发布、第三方核对与安装步骤见
+[正式配对](docs/release.md)。
+在首个正式配对登记并核对前，默认引用 `ghcr.io/tsic404/kos-control-plane:v0.1.0` 与
+`ghcr.io/tsic404/kos-node:v0.1.0` 也不当作已验证或必然可拉取；安装需要实际可拉取并自行核对的
+镜像。
 
 安装需要：
 
@@ -69,12 +76,14 @@ go build -o kosadm ./cmd/kosadm
 | `kosadm uninstall` | 移除安装并输出遗留清单 | [卸载](docs/operations.md#卸载) |
 | `kosadm rescue` | 只读检查原生资源 | [救援](docs/operations.md#救援) |
 | `kosadm status` | 只读报告安装与组件状态 | [状态](docs/operations.md#状态) |
+| `kosadm capability-index --output json` | 只读导出内嵌能力索引原始字节 | [正式配对](docs/release.md#核对正式配对)、[能力索引](docs/operations.md#能力索引) |
 
 ## 文档导航
 
 | 需要 | 读 |
 |---|---|
 | 完整参数、安装形态、数据库与节点固定、升级与卸载流程 | [docs/operations.md](docs/operations.md) |
+| 正式 CLI—控制面配对的核对、发布登记与安装引用 | [docs/release.md](docs/release.md) |
 | 构建、单测、覆盖率与集成测试 | [docs/development.md](docs/development.md) |
 
 ## 构建与测试

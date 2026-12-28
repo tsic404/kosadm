@@ -19,3 +19,11 @@ make integration  # 需要真实 API server 的用例（tests/integration/，不
 `make integration` 会按 `Makefile` 里固定的 envtest 版本下载 kube-apiserver 与 etcd；
 对象定义由 kosd 模块提供，kosadm 不保留第二份副本。每个用例自带 API server，因此集成目标
 用 `-p 1` 串行执行，避免并行启动多个控制面耗尽主机资源。
+
+## 发行配对工具
+
+`pkg/releasepair` 维护固定 CLI—控制面配对的文档解析、OCI 裸 blob 制品、平台推导、索引构建、
+正式核对与 `github.com/tsic404/kos` `refs/heads/release-pairs` 非强制快进登记；`cmd/releasepair`
+是维护者使用的命令行入口
+（`publish` / `promote`），使用方式见[正式配对](release.md#发布与登记)。它的单测使用进程内
+OCI registry、内存 forge 与真实 `-overlay` 构建，随 `make test` 与 `make coverage` 一起执行。

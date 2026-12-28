@@ -21,9 +21,10 @@ kosadm bootstrap --definitions <CRD 目录> --identity-database <控制面数据
 `POST /api/v1/bootstrap/owner` 的领取入口。
 
 `--image` 与 `--node-agent-image` 省略时，安装计划填回默认引用
-`ghcr.io/tsic404/kos-control-plane:v0.1.0` 与 `ghcr.io/tsic404/kos-node:v0.1.0`；这两个引用
-当前没有可用 release 制品。使用自有或私仓制品时必须显式给出这两个参数，三种形态（已有集群、
-引导安装、外置控制面）都接受；没有可拉取的镜像时不要开始安装，也不要依赖默认值。
+`ghcr.io/tsic404/kos-control-plane:v0.1.0` 与 `ghcr.io/tsic404/kos-node:v0.1.0`；默认引用在首个
+正式配对登记并核对前不视为已验证或可拉取，正式控制面引用从
+[正式配对说明](release.md#核对正式配对)取得。使用自有或私仓制品时必须显式给出这两个参数，三种
+形态（已有集群、引导安装、外置控制面）都接受；没有可拉取的镜像时不要开始安装，也不要依赖默认值。
 
 ### 控制面数据库
 
@@ -160,3 +161,15 @@ kosadm upgrade extension --package <包引用>=<本地文件>... --target <组�
 升级并列出原因，通过后写入替换声明并跑一次安装流程。
 
 节点维护是升级的内部步骤，不另设子命令。
+
+## 能力索引
+
+```bash
+kosadm capability-index --output json
+```
+
+只读写出 `kosadm` 内嵌能力索引的原始字节（不重排、不补换行、不重新序列化），不读取
+kubeconfig、安装参数或网络。嵌入索引缺失或不能完整解析时非零退出，stderr 含
+`CapabilityIndexUnavailable`，stdout 为空；退出码 0 时下载件的内嵌登记可按
+[正式配对说明](release.md#核对正式配对)核对。外部同名索引文件或环境变量不会
+改变导出或状态判定结果。

@@ -1,0 +1,256 @@
+name: Release pair
+
+# ADM-C-75: one protected workflow_dispatch publish job with a fixed step
+# order. Every dispatch input, including the full evidence document, is
+# validated by the credential-free preflight job before either of the
+# token-bearing jobs starts. An unauthorized actor never starts the protected
+# job: the separate authorize job resolves github.actor against the maintainer
+# allowlist or repository role and fails with ReleaseMaintainerUnauthorized
+# before any publish job with a mutation token can run. The publish job then
+# uses the protected release-publish environment as the second gate and runs
+# authorize, prepare, registration, and the credential-free reader formal
+# check in order.
+#
+# The ledger credential (KOS_LEDGER_TOKEN) is injected only into the
+# registration step. GITHUB_TOKEN uploads and reads back
+# ghcr.io/tsic404/kosadm only; it never writes the kos repository or any other
+# repository. The publish job never switches the release guide or removes the
+# old finalize entry: that is the separate protected release-docs-migration
+# workflow's one-time job.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Existing checkout-able commit, tag or branch the CLIs are built from'
+        required: true
+        type: string
+      release_id:
+        description: 'Release identifier (letters, digits, ".", "_", "-")'
+        required: true
+        type: string
+      control_plane_image:
+        description: 'Digest-pinned control-plane image, e.g. ghcr.io/tsic404/kos-control-plane@sha256:...'
+        required: true
+        type: string
+      evidence:
+        description: 'Platform capability evidence JSON (see the release guide)'
+        required: true
+        type: string
+      migration_source_commit:
+        description: 'Fixed pre-flow kosadm commit (full 40-hex) whose embedded index is migrated on an empty ledger'
+        required: false
+        default: ''
+        type: string
+      migration_index_sha256:
+        description: 'SHA-256 (64 lowercase hex) of pkg/install/capability_index.json at that commit'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+  id-token: none
+
+concurrency:
+  group: release-pair-${{ github.repository }}-${{ inputs.release_id }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Validate release inputs without credentials
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Validate all dispatch inputs without credentials
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          CONTROL_PLANE_IMAGE: ${{ inputs.control_plane_image }}
+          EVIDENCE: ${{ inputs.evidence }}
+          MIGRATION_SOURCE_COMMIT: ${{ inputs.migration_source_commit }}
+          MIGRATION_INDEX_SHA256: ${{ inputs.migration_index_sha256 }}
+        run: |
+          printf '%s' "$EVIDENCE" > "$RUNNER_TEMP/evidence.json"
+          go run ./cmd/releasepair preflight \
+            --release-id "$RELEASE_ID" \
+            --control-plane-image "$CONTROL_PLANE_IMAGE" \
+            --evidence "$RUNNER_TEMP/evidence.json" \
+            --source-ref "$SOURCE_REF" \
+            --migration-source-commit "$MIGRATION_SOURCE_COMMIT" \
+            --migration-index-sha256 "$MIGRATION_INDEX_SHA256"
+
+  authorize:
+    name: Authorize release maintainer
+    needs: preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve maintainer identity and sourceRef
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_MAINTAINERS: ${{ vars.RELEASE_MAINTAINERS }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: go run ./cmd/releasepair authorize-actor --source-ref "$SOURCE_REF"
+
+  publish:
+    name: Build, register and formally verify pair
+    needs: authorize
+    runs-on: ubuntu-latest
+    environment: release-publish
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check the source commit
+        run: make build && make lint
+
+      - name: Write evidence file
+        env:
+          EVIDENCE: ${{ inputs.evidence }}
+        run: printf '%s' "$EVIDENCE" > "$RUNNER_TEMP/evidence.json"
+
+      - name: Confirm protected publish identity
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_MAINTAINERS: ${{ vars.RELEASE_MAINTAINERS }}
+          RELEASE_ENVIRONMENT: release-publish
+          RELEASE_ENVIRONMENT_APPROVED: "true"
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: go run ./cmd/releasepair authorize --source-ref "$SOURCE_REF"
+
+      - name: Build, upload and read back the candidate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_MAINTAINERS: ${{ vars.RELEASE_MAINTAINERS }}
+          RELEASE_ENVIRONMENT: release-publish
+          RELEASE_ENVIRONMENT_APPROVED: "true"
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          CONTROL_PLANE_IMAGE: ${{ inputs.control_plane_image }}
+          MIGRATION_SOURCE_COMMIT: ${{ inputs.migration_source_commit }}
+          MIGRATION_INDEX_SHA256: ${{ inputs.migration_index_sha256 }}
+        run: |
+          go run ./cmd/releasepair prepare \
+            --release-id "$RELEASE_ID" \
+            --control-plane-image "$CONTROL_PLANE_IMAGE" \
+            --evidence "$RUNNER_TEMP/evidence.json" \
+            --source-ref "$SOURCE_REF" \
+            --migration-source-commit "$MIGRATION_SOURCE_COMMIT" \
+            --migration-index-sha256 "$MIGRATION_INDEX_SHA256" \
+            --source "$GITHUB_WORKSPACE" \
+            --source-commit "$(git rev-parse HEAD)" \
+            --output "$RUNNER_TEMP/prepare-summary.json"
+          sed -n 's/.*"candidateDigest": "\([^"]*\)".*/\1/p' "$RUNNER_TEMP/prepare-summary.json" > "$RUNNER_TEMP/candidate.digest"
+
+      - name: Verify and register the accepted candidate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KOS_LEDGER_TOKEN: ${{ secrets.KOS_LEDGER_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_MAINTAINERS: ${{ vars.RELEASE_MAINTAINERS }}
+          RELEASE_ENVIRONMENT: release-publish
+          RELEASE_ENVIRONMENT_APPROVED: "true"
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          CONTROL_PLANE_IMAGE: ${{ inputs.control_plane_image }}
+          MIGRATION_SOURCE_COMMIT: ${{ inputs.migration_source_commit }}
+          MIGRATION_INDEX_SHA256: ${{ inputs.migration_index_sha256 }}
+        run: |
+          go run ./cmd/releasepair promote \
+            --release-id "$RELEASE_ID" \
+            --control-plane-image "$CONTROL_PLANE_IMAGE" \
+            --candidate-digest "$(cat "$RUNNER_TEMP/candidate.digest")" \
+            --evidence "$RUNNER_TEMP/evidence.json" \
+            --source-ref "$SOURCE_REF" \
+            --migration-source-commit "$MIGRATION_SOURCE_COMMIT" \
+            --migration-index-sha256 "$MIGRATION_INDEX_SHA256" \
+            --source "$GITHUB_WORKSPACE" \
+            --source-commit "$(git rev-parse HEAD)" \
+            --fail-on-pending \
+            --output "$RUNNER_TEMP/register-summary.json"
+          sed -n 's/.*"ledgerCommit": "\([^"]*\)".*/\1/p' "$RUNNER_TEMP/register-summary.json" > "$RUNNER_TEMP/expected-ledger.commit"
+
+      - name: Credential-free formal reader check
+        env:
+          GITHUB_API_URL: ${{ github.api_url }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          CONTROL_PLANE_IMAGE: ${{ inputs.control_plane_image }}
+        run: |
+          CANDIDATE_DIGEST=$(sed -n 's/.*"candidateDigest": "\([^"]*\)".*/\1/p' "$RUNNER_TEMP/prepare-summary.json")
+          EXPECTED_LEDGER_COMMIT=$(sed -n 's/.*"ledgerCommit": "\([^"]*\)".*/\1/p' "$RUNNER_TEMP/register-summary.json")
+          go run ./cmd/releasepair verify-formal \
+            --release-id "$RELEASE_ID" \
+            --control-plane-image "$CONTROL_PLANE_IMAGE" \
+            --candidate-digest "$CANDIDATE_DIGEST" \
+            --expected-ledger-commit "$EXPECTED_LEDGER_COMMIT" \
+            --formal-evidence "$RUNNER_TEMP/formal-evidence.json" \
+            --output "$RUNNER_TEMP/formal-summary.json"
+
+      - name: Summarize release pair
+        if: always()
+        run: |
+          {
+            echo "### Release pair summary"
+            echo ""
+            echo '```json'
+            cat "$RUNNER_TEMP/prepare-summary.json" "$RUNNER_TEMP/register-summary.json" "$RUNNER_TEMP/formal-summary.json" 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload summary and formal evidence
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-pair-${{ inputs.release_id }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/prepare-summary.json
+            ${{ runner.temp }}/register-summary.json
+            ${{ runner.temp }}/formal-summary.json
+            ${{ runner.temp }}/formal-evidence.json
