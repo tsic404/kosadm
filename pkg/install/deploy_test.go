@@ -49,39 +49,42 @@ func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 	}
 }
 
-// TestControlPlaneDeploymentCarriesTheTokenTable pins the token-table delivery:
-// the control plane must publish the data-plane token table into a writable
-// directory it is pointed at, or every app session fails at its first publish.
-// The pod's group owns the mounts so the unprivileged process can create the
-// table (KOSD-C-14, KOSD-C-85).
-func TestControlPlaneDeploymentCarriesTheTokenTable(t *testing.T) {
+// TestControlPlaneDeploymentCarriesTheWindowVerificationEntry pins the private
+// window-token check on the single-cluster forms: the control plane mounts its
+// serving certificate and trusting authority read-only and is pointed at the
+// private port, while the audit log stays read-only and the init container
+// prepares only the backup root (KOSD-C-131).
+func TestControlPlaneDeploymentCarriesTheWindowVerificationEntry(t *testing.T) {
 	plans := map[string]Plan{
 		"existing-cluster": {Mode: ModeExisting, Owner: "owner"},
 		"bootstrap":        {Mode: ModeBootstrap, Owner: "owner", Nodes: 1},
-		"external-control-plane": {
-			Mode: ModeExternal, Owner: "owner",
-			Managed: ManagedEndpoint{Server: "https://managed.example:6443", Authority: []byte("authority")},
-		},
 	}
 	for name, plan := range plans {
 		deployment := deploymentDocument(t, renderedControlPlane(t, plan))
 		container := controlPlaneContainer(t, deployment)
-		if !hasArgument(container, "-token-table-dir", TokenTableDirectory) {
-			t.Fatalf("%s: args = %v, want -token-table-dir %s", name, container["args"], TokenTableDirectory)
+		if !hasArgument(container, "-window-verification-address", ":9446") {
+			t.Fatalf("%s: args = %v, want the private window-verification address", name, container["args"])
+		}
+		if !hasArgument(container, "-window-verification-cert-file", "/var/run/kos/window-verification/tls.crt") ||
+			!hasArgument(container, "-window-verification-key-file", "/var/run/kos/window-verification/tls.key") ||
+			!hasArgument(container, "-window-verification-client-ca-file", "/var/run/kos/window-verification-ca/ca.crt") {
+			t.Fatalf("%s: args = %v, want the window-verification certificate paths", name, container["args"])
 		}
 		if !hasArgument(container, "-audit-log", AuditLogPath) {
 			t.Fatalf("%s: args = %v, want -audit-log %s", name, container["args"], AuditLogPath)
 		}
 		mounts, _ := container["volumeMounts"].([]any)
-		if !hasWritableMount(mounts, TokenTableVolume, TokenTableDirectory) {
-			t.Fatalf("%s: volumeMounts = %v, want %s writable at %s", name, mounts, TokenTableVolume, TokenTableDirectory)
+		if !hasReadOnlyMount(mounts, "window-verification-server", "/var/run/kos/window-verification") ||
+			!hasReadOnlyMount(mounts, "window-verification-client-ca", "/var/run/kos/window-verification-ca") {
+			t.Fatalf("%s: volumeMounts = %v, want the window-verification material read-only", name, mounts)
 		}
 		if !hasReadOnlyMount(mounts, AuditVolume, AuditDirectory) {
 			t.Fatalf("%s: volumeMounts = %v, want %s read-only at %s", name, mounts, AuditVolume, AuditDirectory)
 		}
 		volumes, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "volumes")
-		if err != nil || !hasHostPathVolume(volumes, TokenTableVolume, TokenTableDirectory) {
-			t.Fatalf("%s: volumes = %v (%v), want the host token-table directory", name, volumes, err)
+		if err != nil || !hasSecretVolume(volumes, "window-verification-server", WindowVerificationServerSecret) ||
+			!hasSecretVolume(volumes, "window-verification-client-ca", WindowVerificationClientCASecret) {
+			t.Fatalf("%s: volumes = %v (%v), want the window-verification secrets", name, volumes, err)
 		}
 		if err != nil || !hasHostPathVolume(volumes, AuditVolume, AuditDirectory) {
 			t.Fatalf("%s: volumes = %v (%v), want the host audit directory", name, volumes, err)
@@ -103,22 +106,22 @@ func TestControlPlaneDeploymentCarriesTheTokenTable(t *testing.T) {
 			t.Fatalf("%s: init securityContext = %v, want root: the host directory belongs to root", name, preparationContext)
 		}
 		preparationMounts, _ := preparation["volumeMounts"].([]any)
-		if !hasWritableMount(preparationMounts, TokenTableVolume, TokenTableDirectory) {
-			t.Fatalf("%s: init volumeMounts = %v, want %s at %s", name, preparationMounts, TokenTableVolume, TokenTableDirectory)
+		if !hasWritableMount(preparationMounts, BackupVolume, DefaultBackupRoot) {
+			t.Fatalf("%s: init volumeMounts = %v, want %s at %s", name, preparationMounts, BackupVolume, DefaultBackupRoot)
 		}
 		command, _ := preparation["command"].([]any)
-		if len(command) != 3 || !strings.Contains(command[2].(string), "chown 65532:65532 "+TokenTableDirectory) ||
-			!strings.Contains(command[2].(string), "chmod 0755 "+TokenTableDirectory) {
+		if len(command) != 3 || !strings.Contains(command[2].(string), "chown 65532:65532 "+DefaultBackupRoot) ||
+			!strings.Contains(command[2].(string), "chmod 0755 "+DefaultBackupRoot) {
 			t.Fatalf("%s: init command = %v, want the directory handed to the image user, world-traversable", name, command)
 		}
 	}
 }
 
-// TestControlPlaneTokenPreparationUsesTheDatabaseOwner pins the identity the
-// token directory is handed to when the installation seeded a database: the
+// TestControlPlaneBackupPreparationUsesTheDatabaseOwner pins the identity the
+// backup root is handed to when the installation seeded a database: the
 // workload runs as the file's owner, not the image's own user, so the
-// preparation has to use that account (KOSD-C-14, KOSD-C-85).
-func TestControlPlaneTokenPreparationUsesTheDatabaseOwner(t *testing.T) {
+// preparation has to use that account (KOSD-C-41).
+func TestControlPlaneBackupPreparationUsesTheDatabaseOwner(t *testing.T) {
 	database := DatabaseDelivery{
 		Path:  "/var/lib/kosd/kos.db",
 		Node:  "node-a",
@@ -127,23 +130,22 @@ func TestControlPlaneTokenPreparationUsesTheDatabaseOwner(t *testing.T) {
 	deployment := deploymentDocument(t, renderedControlPlane(t, Plan{Mode: ModeExisting, Owner: "owner", Database: &database}))
 	initContainers, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "initContainers")
 	if err != nil || len(initContainers) != 1 {
-		t.Fatalf("initContainers = %v (%v), want the token-table preparation", initContainers, err)
+		t.Fatalf("initContainers = %v (%v), want the host-directory preparation", initContainers, err)
 	}
 	preparation, _ := initContainers[0].(map[string]any)
 	command, _ := preparation["command"].([]any)
-	if len(command) != 3 || !strings.Contains(command[2].(string), "chown 1000:1001 "+TokenTableDirectory) {
-		t.Fatalf("init command = %v, want the token directory handed to the database owner", command)
+	if len(command) != 3 || !strings.Contains(command[2].(string), "chown 1000:1001 "+DefaultBackupRoot) {
+		t.Fatalf("init command = %v, want the backup root handed to the database owner", command)
 	}
 }
 
-// TestTokenPreparationMakesTheDirectoryReadable proves the rendered preparation
-// does what both sides need: the workload's account owns the directory and can
-// publish the table, while the data plane mounts the same directory under
-// another account and has to traverse it and read the world-readable file. The
-// test runs the rendered command with the fixed directory replaced by a
-// temporary one and the owner replaced by this test's account, because an
-// unprivileged test cannot chown to the image user (KOSD-C-14, KOSD-C-85).
-func TestTokenPreparationMakesTheDirectoryReadable(t *testing.T) {
+// TestBackupPreparationMakesTheDirectoryReadable proves the rendered
+// preparation does what the worker needs: it creates the backup root and hands
+// it to the workload's account so the process can write its runs. The test runs
+// the rendered command with the fixed directory replaced by a temporary one and
+// the owner replaced by this test's account, because an unprivileged test
+// cannot chown to the image user (KOSD-C-41).
+func TestBackupPreparationMakesTheDirectoryReadable(t *testing.T) {
 	database := DatabaseDelivery{
 		Path:  "/var/lib/kosd/kos.db",
 		Node:  "node-a",
@@ -152,26 +154,14 @@ func TestTokenPreparationMakesTheDirectoryReadable(t *testing.T) {
 	deployment := deploymentDocument(t, renderedControlPlane(t, Plan{Mode: ModeExisting, Owner: "owner", Database: &database}))
 	initContainers, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "initContainers")
 	if err != nil || len(initContainers) != 1 {
-		t.Fatalf("initContainers = %v (%v), want the token-table preparation", initContainers, err)
+		t.Fatalf("initContainers = %v (%v), want the host-directory preparation", initContainers, err)
 	}
 	preparation, _ := initContainers[0].(map[string]any)
 	command, _ := preparation["command"].([]any)
-	directory := filepath.Join(t.TempDir(), "app-tokens")
 	backup := filepath.Join(t.TempDir(), "backups")
-	script := strings.ReplaceAll(command[2].(string), TokenTableDirectory, directory)
-	script = strings.ReplaceAll(script, DefaultBackupRoot, backup)
+	script := strings.ReplaceAll(command[2].(string), DefaultBackupRoot, backup)
 	if output, err := exec.Command("/bin/sh", "-c", script).CombinedOutput(); err != nil {
 		t.Fatalf("run the host-directory preparation: %v\n%s", err, output)
-	}
-	info, err := os.Stat(directory)
-	if err != nil {
-		t.Fatalf("read the prepared directory: %v", err)
-	}
-	if mode := info.Mode().Perm(); mode != 0o755 {
-		t.Fatalf("prepared directory mode = %04o, want 0755: the data plane's account is neither owner nor group member", mode)
-	}
-	if mode := info.Mode().Perm(); mode&0o005 != 0o005 {
-		t.Fatalf("prepared directory mode = %04o, want other read and traverse for the data plane", mode)
 	}
 	backupInfo, err := os.Stat(backup)
 	if err != nil {
@@ -179,24 +169,6 @@ func TestTokenPreparationMakesTheDirectoryReadable(t *testing.T) {
 	}
 	if mode := backupInfo.Mode().Perm(); mode != 0o755 {
 		t.Fatalf("prepared backup directory mode = %04o, want 0755", mode)
-	}
-	path := filepath.Join(directory, "tokens.json")
-	table, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatalf("create the token table in the prepared directory: %v", err)
-	}
-	if _, err := table.WriteString(`{"tokens":[]}`); err != nil {
-		t.Fatalf("write the token table: %v", err)
-	}
-	if err := table.Close(); err != nil {
-		t.Fatalf("close the token table: %v", err)
-	}
-	published, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read the token table: %v", err)
-	}
-	if string(published) != `{"tokens":[]}` {
-		t.Fatalf("token table = %q, want the published content", published)
 	}
 }
 
@@ -210,10 +182,10 @@ func TestTokenPreparationMakesTheDirectoryReadable(t *testing.T) {
 // the state claim, while a plan that seeds no database keeps the image's own
 // database: installation renders no claim delivery, because a plan must stay
 // deployable where no provisioner exists. The install path adds one init
-// container the bare manifest cannot carry: the token and backup directories
-// are hostPaths, and fsGroup does not change a hostPath's owner, so the
-// installation hands them to the workload's account before the process starts
-// (KOSD-C-14, KOSD-C-85, KOSD-C-41). And the install path enables what the
+// container the bare manifest cannot carry: the backup root is a hostPath, and
+// fsGroup does not change a hostPath's owner, so the installation hands it to
+// the workload's account before the process starts (KOSD-C-41). And the
+// install path enables what the
 // bare manifest leaves to the process defaults: the terminal executor and the
 // backup image and root, because an installation must execute Pod sessions and
 // give backup policies a target (ADR-043, KOSD-C-41). Everything else has to
@@ -222,7 +194,7 @@ func TestControlPlaneDeploymentMatchesTheKosdManifest(t *testing.T) {
 	shipped := shippedKosdDeployment(t)
 	rendered := deploymentDocument(t, renderedControlPlane(t, Plan{Mode: ModeExisting, Owner: "owner"}))
 	if _, found, err := unstructured.NestedFieldNoCopy(rendered.Object, "spec", "template", "spec", "initContainers"); err != nil || !found {
-		t.Fatalf("the rendered workload carries no token-table preparation (%v)", err)
+		t.Fatalf("the rendered workload carries no host-directory preparation (%v)", err)
 	}
 	unstructured.RemoveNestedField(rendered.Object, "spec", "template", "spec", "initContainers")
 	if _, found, err := unstructured.NestedFieldNoCopy(shipped.Object, "spec", "template", "spec", "initContainers"); err != nil || found {
@@ -485,7 +457,6 @@ func TestPlanNormalizeBackupRootRefusesADirectoryTheWorkloadCannotMount(t *testi
 		"relative":                     {root: "backups"},
 		"inside the package directory": {root: PackageDirectory + "/backups"},
 		"inside the audit directory":   {root: AuditDirectory + "/backups"},
-		"inside the token table":       {root: TokenTableDirectory + "/backups"},
 		"the database directory":       {root: "/var/lib/kosd", database: &database},
 		"an ancestor of the database":  {root: "/var/lib", database: &database},
 	}
@@ -564,6 +535,38 @@ func TestRenderGrantsTerminalExec(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("role in %s = %v, want pods/exec create", namespace, nestedSlice(t, role, "rules"))
+		}
+	}
+}
+
+// TestRenderGrantsApplicationReconcilerWrites pins the namespaced writes the
+// app reconciler needs for objects an ApplicationDefinition template renders:
+// it applies the dedicated ServiceAccount, workload, Service and the Role and
+// RoleBinding that grant the backend its own least-privilege access (KOSD-C-04,
+// KOSD-C-129, KOSD-C-131).
+func TestRenderGrantsApplicationReconcilerWrites(t *testing.T) {
+	plan := Plan{Mode: ModeExisting, Owner: "owner", Applications: []string{"team"}}
+	documents, err := Render(plan)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	for _, namespace := range append([]string{DefaultNamespace}, plan.Applications...) {
+		role := namespaceRoleOf(t, documents, namespace)
+		grants := map[string]bool{}
+		for _, raw := range nestedSlice(t, role, "rules") {
+			rule, _ := raw.(map[string]any)
+			verbs := stringsOf(rule["verbs"])
+			if !containsAll(verbs, "get", "list", "watch", "create", "update", "patch", "delete") {
+				continue
+			}
+			for _, resource := range stringsOf(rule["resources"]) {
+				grants[resource] = true
+			}
+		}
+		for _, resource := range []string{"serviceaccounts", "deployments", "services", "roles", "rolebindings"} {
+			if !grants[resource] {
+				t.Fatalf("role in %s = %v, want full write on %s", namespace, nestedSlice(t, role, "rules"), resource)
+			}
 		}
 	}
 }
@@ -935,6 +938,18 @@ func hasHostPathVolume(volumes []any, name, directory string) bool {
 		volume, _ := raw.(map[string]any)
 		hostPath, _ := volume["hostPath"].(map[string]any)
 		if volume["name"] == name && hostPath["path"] == directory && hostPath["type"] == "DirectoryOrCreate" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSecretVolume reports whether one volume projects the named Secret.
+func hasSecretVolume(volumes []any, name, secretName string) bool {
+	for _, raw := range volumes {
+		volume, _ := raw.(map[string]any)
+		secret, _ := volume["secret"].(map[string]any)
+		if volume["name"] == name && secret["secretName"] == secretName {
 			return true
 		}
 	}
