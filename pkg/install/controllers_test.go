@@ -73,6 +73,52 @@ func TestRenderControllerCredentialEntry(t *testing.T) {
 	}
 }
 
+// TestRenderWindowVerificationEntry verifies the install seam of KOSD-C-131:
+// the private window-token check has its own registration document, authority
+// and serving certificate before any backend is approved, and the control
+// plane is wired to them independently of the channel credential entry.
+func TestRenderWindowVerificationEntry(t *testing.T) {
+	documents, err := Render(Plan{Mode: ModeExisting, Owner: "owner"})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	for _, name := range []string{WindowVerificationClientCASecret, WindowVerificationServerSecret} {
+		documentByName(t, documents, "Secret", name)
+	}
+	registration := documentByName(t, documents, "ConfigMap", WindowVerificationBindingsConfigMap)
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(registration.Object["data"].(map[string]any)[WindowVerificationBindingsKey].(string)), &entries); err != nil {
+		t.Fatalf("decode %s: %v", WindowVerificationBindingsConfigMap, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("%s = %+v, want no binding before an operator approves one", WindowVerificationBindingsConfigMap, entries)
+	}
+	controlPlane := documentByName(t, documents, "Deployment", ControlPlaneName)
+	controlPlaneArgs := containerArgs(t, controlPlane)
+	for _, flag := range []string{
+		"-window-verification-address", "-window-verification-cert-file",
+		"-window-verification-key-file", "-window-verification-client-ca-file",
+	} {
+		if !containsString(controlPlaneArgs, flag) {
+			t.Fatalf("control-plane args %v miss %s", controlPlaneArgs, flag)
+		}
+	}
+	service := documentByName(t, documents, "Service", ControlPlaneName)
+	ports, _, err := unstructuredNestedSlice(service.Object, "spec", "ports")
+	if err != nil {
+		t.Fatalf("read the control-plane service ports: %v", err)
+	}
+	served := false
+	for _, port := range ports {
+		if port.(map[string]any)["name"] == "window-verification" {
+			served = true
+		}
+	}
+	if !served {
+		t.Fatalf("the control-plane service ports %v expose no window-verification port", ports)
+	}
+}
+
 // TestExternalControlPlaneCarriesNoCredentialEntry verifies KOSD-C-106's other
 // half at the install seam: the external form does not run controller backends,
 // so neither the managed-cluster documents nor the control-plane side carry the
@@ -88,8 +134,8 @@ func TestExternalControlPlaneCarriesNoCredentialEntry(t *testing.T) {
 			t.Fatalf("%s: render: %v", name, err)
 		}
 		for kind, names := range map[string][]string{
-			"Secret":    {CredentialServerSecret, KernelClientSecret, CredentialClientCASecret},
-			"ConfigMap": {ControllerRuntimeConfigMap, CredentialBindingConfigMap},
+			"Secret":    {CredentialServerSecret, KernelClientSecret, CredentialClientCASecret, WindowVerificationServerSecret, WindowVerificationClientCASecret},
+			"ConfigMap": {ControllerRuntimeConfigMap, CredentialBindingConfigMap, WindowVerificationBindingsConfigMap},
 		} {
 			for _, object := range names {
 				for _, document := range documents {
@@ -103,7 +149,7 @@ func TestExternalControlPlaneCarriesNoCredentialEntry(t *testing.T) {
 			if document.Object.GetKind() != "Deployment" {
 				continue
 			}
-			for _, flag := range []string{"-credential-address", "-credential-cert-file", "-credential-key-file", "-credential-client-ca-file"} {
+			for _, flag := range []string{"-credential-address", "-credential-cert-file", "-credential-key-file", "-credential-client-ca-file", "-window-verification-address"} {
 				if containsString(containerArgs(t, document.Object), flag) {
 					t.Fatalf("%s: %s passed %s to the control plane", name, document.Object.GetName(), flag)
 				}

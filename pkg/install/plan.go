@@ -87,13 +87,6 @@ const (
 	AuditVolume = "audit"
 	// AuditLogPath is the audit log file inside AuditDirectory.
 	AuditLogPath = AuditDirectory + "/audit.log"
-	// TokenTableDirectory is where the control plane publishes the
-	// data-plane token table. It must be mounted writable: the process creates
-	// the table on first start, and an unwritable path stops app sessions.
-	TokenTableDirectory = "/var/lib/kos/app-tokens"
-	// TokenTableVolume is the workload volume that carries that directory.
-	TokenTableVolume = "app-tokens"
-
 	// DefaultBackupRoot is the host directory an installation reserves for
 	// backups: the backup worker reaches the volume data it copies under it
 	// and a policy that names no target writes its runs there (KOSD-C-41,
@@ -353,7 +346,7 @@ func validateBackupRoot(plan Plan) error {
 	if !filepath.IsAbs(plan.BackupRoot) {
 		return fmt.Errorf("backup root %q must be an absolute path: the workload mounts it by the same path it is written", plan.BackupRoot)
 	}
-	for _, directory := range []string{PackageDirectory, AuditDirectory, TokenTableDirectory} {
+	for _, directory := range []string{PackageDirectory, AuditDirectory} {
 		if plan.BackupRoot == directory || strings.HasPrefix(plan.BackupRoot, directory+"/") {
 			return fmt.Errorf("backup root %q is inside the mounted directory %s: the read-only mount hides it", plan.BackupRoot, directory)
 		}

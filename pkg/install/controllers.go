@@ -5,6 +5,7 @@ import (
 
 	"github.com/tsic404/kosd/pkg/approval"
 	"github.com/tsic404/kosd/pkg/controllerbackend"
+	"github.com/tsic404/kosd/pkg/windowverification"
 )
 
 // The installation-owned objects of ADR-049 are rendered by kosd's
@@ -49,6 +50,23 @@ const (
 	// ControlPlaneName is the control-plane workload and its service. The
 	// backend dials its private entry through it.
 	ControlPlaneName = controllerbackend.ControlPlaneName
+	// WindowVerificationBindingsConfigMap is the registration document the
+	// private window-token check reads (KOSD-C-131).
+	WindowVerificationBindingsConfigMap = windowverification.BindingsConfigMap
+	// WindowVerificationBindingsKey is its JSON array key.
+	WindowVerificationBindingsKey = windowverification.BindingsKey
+	// WindowVerificationClientCASecret carries the authority the private
+	// window-token check verifies backend client certificates with.
+	WindowVerificationClientCASecret = windowverification.ClientCASecret
+	// WindowVerificationClientCAKey is the Certificate key inside that Secret.
+	WindowVerificationClientCAKey = windowverification.ClientCAKey
+	// WindowVerificationClientCAKeyKey is the authority private key key.
+	WindowVerificationClientCAKeyKey = windowverification.ClientCAKeyKey
+	// WindowVerificationServerSecret is the control plane's serving certificate
+	// for the private window-token check.
+	WindowVerificationServerSecret = windowverification.ServerSecret
+	// WindowVerificationPort is where the control plane serves the check.
+	WindowVerificationPort = windowverification.Port
 )
 
 // ControllerBackend is one installation-approved extension controller backend
@@ -82,8 +100,15 @@ func controllerEntryDocuments(plan Plan) ([]Document, error) {
 	if err != nil {
 		return nil, fmt.Errorf("render the controller credential entry: %w", err)
 	}
-	documents := make([]Document, 0, len(rendered))
+	checkDocuments, err := windowverification.Documents(windowverification.Spec{Namespace: plan.Namespace, Install: plan.Namespace})
+	if err != nil {
+		return nil, fmt.Errorf("render the window verification entry: %w", err)
+	}
+	documents := make([]Document, 0, len(rendered)+len(checkDocuments))
 	for _, document := range rendered {
+		documents = append(documents, Document{GVR: document.GVR, Object: document.Object})
+	}
+	for _, document := range checkDocuments {
 		documents = append(documents, Document{GVR: document.GVR, Object: document.Object})
 	}
 	return documents, nil

@@ -41,6 +41,10 @@ Usage:
   kosadm status    [flags]   report the installation and its components
   kosadm capability-index --output json
                              print the embedded control-plane capability index
+  kosadm window-verification approve <system-component-uid> <package-digest> <app-id> <application-uid>
+                             approve one backend to verify window tokens privately
+  kosadm window-verification revoke  <system-component-uid> <package-digest> <app-id> <application-uid>
+                             withdraw one approved backend
   kosadm help                print this text
 
 The upgrade forms are described by: kosadm upgrade help
@@ -94,6 +98,8 @@ func (c *cli) run(args []string, out io.Writer) error {
 		return c.runStatus(args[1:], out)
 	case "capability-index":
 		return c.runCapabilityIndex(args[1:], out)
+	case "window-verification":
+		return c.runWindowVerification(args[1:], out)
 	case "help", "-h", "--help":
 		usage(out)
 		return nil

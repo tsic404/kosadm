@@ -12,6 +12,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
+	"github.com/tsic404/kosd/pkg/windowverification"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -427,8 +428,9 @@ func clusterRole(plan Plan, labels map[string]any) *unstructured.Unstructured {
 }
 
 // namespaceRole grants the control plane the namespaced writes C-04 allocates
-// to its reconcilers inside one granted namespace: rendered workloads, the
-// route objects, claims, action records and backups. It never grants
+// to its reconcilers inside one granted namespace: rendered workloads,
+// ServiceAccounts, the Roles and RoleBindings they render, the route objects,
+// claims, action records and backups. It never grants
 // cluster-scoped kinds, because a Role cannot, and it is bound only to the
 // control-plane identity.
 func namespaceRole(plan Plan, namespace string, labels map[string]any) *unstructured.Unstructured {
@@ -437,7 +439,7 @@ func namespaceRole(plan Plan, namespace string, labels map[string]any) *unstruct
 		"rules": []any{
 			rule([]string{""}, []string{
 				"configmaps", "endpoints", "events", "persistentvolumeclaims", "pods", "pods/log",
-				"secrets", "services",
+				"secrets", "serviceaccounts", "services",
 			}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
 			// The terminal executor opens a session into one container through
 			// the exec subresource (ADR-043); that subresource needs its own
@@ -448,7 +450,7 @@ func namespaceRole(plan Plan, namespace string, labels map[string]any) *unstruct
 			rule([]string{"networking.k8s.io"}, []string{"ingresses"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
 			rule([]string{"policy"}, []string{"poddisruptionbudgets"}, []string{"get", "list", "watch"}),
 			rule([]string{""}, []string{"limitranges"}, []string{"get", "list", "watch"}),
-			rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"}, []string{"get", "list", "watch"}),
+			rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
 		},
 	})
 }
@@ -514,9 +516,8 @@ func clusterRoleBinding(plan Plan, labels map[string]any) *unstructured.Unstruct
 // form mounts the credential to the managed cluster: the secret is written by
 // the install run and never leaves the control-plane cluster (C-14). Every form
 // mounts the package directory, so an operator delivers an extension artifact
-// by dropping it on the host (C-17), and the audit and token-table directories,
-// because the process reads the API server's audit log and publishes the
-// data-plane token table beside the database (KOSD-C-14, KOSD-C-85).
+// by dropping it on the host (C-17), and the audit directory, because the
+// process reads the API server's audit log beside the database.
 //
 // An installation that seeded a database mounts that file's directory: the
 // process serves the file the install wrote, so the credential it prints signs
@@ -538,10 +539,10 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 	volumes := []any{}
 	args := []any{
 		"-packages", PackageDirectory,
+		"-namespace", plan.Namespace,
 		"-webhook-address", ReferenceAdmissionAddress,
 		"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":" + strconv.Itoa(ReferenceAdmissionPort),
 		"-audit-log", AuditLogPath,
-		"-token-table-dir", TokenTableDirectory,
 		"-extension-writer-url", "http://" + WriteExecutorName + "." + plan.Namespace + ".svc:" + strconv.Itoa(WriteExecutorPort),
 		// Pod session execution runs on the control plane (ADR-043): without
 		// an executor the process answers every session with
@@ -636,6 +637,49 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 				},
 			},
 		)
+		// The private per-request window-token check is separate from the
+		// credential channel: its own entry, registration and identity
+		// (KOSD-C-131). The external form runs no own backend, so it carries
+		// neither the entry nor its material.
+		args = append(args,
+			"-window-verification-address", ":"+strconv.Itoa(windowverification.Port),
+			"-window-verification-cert-file", windowverification.ClientMountPath+"/tls.crt",
+			"-window-verification-key-file", windowverification.ClientMountPath+"/tls.key",
+			"-window-verification-client-ca-file", "/var/run/kos/window-verification-ca/ca.crt",
+		)
+		mounts = append(mounts,
+			map[string]any{
+				"name":      "window-verification-server",
+				"mountPath": windowverification.ClientMountPath,
+				"readOnly":  true,
+			},
+			map[string]any{
+				"name":      "window-verification-client-ca",
+				"mountPath": "/var/run/kos/window-verification-ca",
+				"readOnly":  true,
+			},
+		)
+		volumes = append(volumes,
+			map[string]any{
+				"name": "window-verification-server",
+				"secret": map[string]any{
+					"secretName": windowverification.ServerSecret,
+					"items": []any{
+						map[string]any{"key": windowverification.ServerCertKey, "path": "tls.crt"},
+						map[string]any{"key": windowverification.ServerKeyKey, "path": "tls.key"},
+					},
+				},
+			},
+			map[string]any{
+				"name": "window-verification-client-ca",
+				"secret": map[string]any{
+					"secretName": windowverification.ClientCASecret,
+					"items": []any{
+						map[string]any{"key": windowverification.ClientCAKey, "path": "ca.crt"},
+					},
+				},
+			},
+		)
 	}
 	mounts = append(mounts,
 		map[string]any{
@@ -647,10 +691,6 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"name":      AuditVolume,
 			"mountPath": AuditDirectory,
 			"readOnly":  true,
-		},
-		map[string]any{
-			"name":      TokenTableVolume,
-			"mountPath": TokenTableDirectory,
 		},
 	)
 	volumes = append(volumes,
@@ -665,13 +705,6 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"name": AuditVolume,
 			"hostPath": map[string]any{
 				"path": AuditDirectory,
-				"type": "DirectoryOrCreate",
-			},
-		},
-		map[string]any{
-			"name": TokenTableVolume,
-			"hostPath": map[string]any{
-				"path": TokenTableDirectory,
 				"type": "DirectoryOrCreate",
 			},
 		},
@@ -716,26 +749,17 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		"securityContext":    map[string]any{"fsGroup": ControlPlaneGroup},
 		"initContainers": []any{map[string]any{
 			// fsGroup does not change a hostPath's owner, so the kubelet would
-			// leave the token and backup directories owned by root, and the
-			// unprivileged process could neither publish the table nor write a
-			// backup run. The init container hands both to the account the
-			// workload runs as before it starts. The token directory stays
-			// world-traversable and the table world-readable: the data plane
-			// mounts the same directory under another account and reads the
-			// table without being the owner (KOSD-C-14, KOSD-C-85, KOSD-C-41).
+			// leave the backup directory owned by root, and the unprivileged
+			// process could not write a backup run. The init container hands it
+			// to the account the workload runs as before it starts
+			// (KOSD-C-41).
 			"name":  "prepare-host-directories",
 			"image": plan.Image,
 			"command": []any{"/bin/sh", "-c",
-				"mkdir -p " + TokenTableDirectory + " && chown " + tokenOwner + " " + TokenTableDirectory +
-					" && chmod 0755 " + TokenTableDirectory +
-					" && mkdir -p " + plan.BackupRoot + " && chown " + tokenOwner + " " + plan.BackupRoot +
+				"mkdir -p " + plan.BackupRoot + " && chown " + tokenOwner + " " + plan.BackupRoot +
 					" && chmod 0755 " + plan.BackupRoot},
 			"securityContext": map[string]any{"runAsUser": int64(0)},
 			"volumeMounts": []any{
-				map[string]any{
-					"name":      TokenTableVolume,
-					"mountPath": TokenTableDirectory,
-				},
 				map[string]any{
 					"name":      BackupVolume,
 					"mountPath": plan.BackupRoot,
@@ -802,6 +826,11 @@ func controlPlaneService(plan Plan, labels map[string]any) *unstructured.Unstruc
 			"name":       "channel-credential",
 			"port":       int64(CredentialPort),
 			"targetPort": int64(CredentialPort),
+		})
+		ports = append(ports, map[string]any{
+			"name":       "window-verification",
+			"port":       int64(windowverification.Port),
+			"targetPort": int64(windowverification.Port),
 		})
 	}
 	return object("v1", "Service", ControlPlaneName, plan.Namespace, map[string]any{
