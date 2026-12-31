@@ -73,6 +73,14 @@ func Render(plan Plan) ([]Document, error) {
 			Object: namespaceRoleBinding(plan, namespace, labels),
 		})
 	}
+	if plan.Mode != ModeExternal {
+		// The origin registry and routing document live in the KOS namespace;
+		// the external form leaves private routing and asset material out of the
+		// managed cluster (ADM-C-54, ADM-C-77).
+		documents = append(documents, windowConfigMapDocuments(plan, labels)...)
+		documents = append(documents, originIdentityDocuments(plan, labels)...)
+		documents = append(documents, assetReadbackDocuments(plan, labels)...)
+	}
 	// Every form delivers the per-node agent into the cluster it reconciles:
 	// the agent runs where the nodes are, which is the managed cluster even
 	// when the control plane runs elsewhere (C-54).
@@ -434,24 +442,36 @@ func clusterRole(plan Plan, labels map[string]any) *unstructured.Unstructured {
 // cluster-scoped kinds, because a Role cannot, and it is bound only to the
 // control-plane identity.
 func namespaceRole(plan Plan, namespace string, labels map[string]any) *unstructured.Unstructured {
+	rules := []any{
+		rule([]string{""}, []string{
+			"configmaps", "endpoints", "events", "persistentvolumeclaims", "pods", "pods/log",
+			"secrets", "serviceaccounts", "services",
+		}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+	}
+	if namespace == plan.Namespace {
+		// The runtime origin identity is split into its own ServiceAccount
+		// (KOSD-C-115); this role keeps only read access to the routing
+		// document, which the observer consumes (KOSD-C-130).
+		rules = append(rules,
+			namedRule([]string{""}, []string{"configmaps"}, []string{"get"}, []string{WindowRoutingConfigMap}),
+		)
+	}
+	rules = append(rules,
+		// The terminal executor opens a session into one container through
+		// the exec subresource (ADR-043); that subresource needs its own
+		// grant, and a session only creates one (KOSD-C-90).
+		rule([]string{""}, []string{"pods/exec"}, []string{"create"}),
+		rule([]string{"apps"}, []string{"deployments", "statefulsets", "daemonsets", "replicasets"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		rule([]string{"batch"}, []string{"jobs", "cronjobs"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		rule([]string{"networking.k8s.io"}, []string{"ingresses"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+		rule([]string{"discovery.k8s.io"}, []string{"endpointslices"}, []string{"get", "list", "watch"}),
+		rule([]string{"policy"}, []string{"poddisruptionbudgets"}, []string{"get", "list", "watch"}),
+		rule([]string{""}, []string{"limitranges"}, []string{"get", "list", "watch"}),
+		rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
+	)
 	return object("rbac.authorization.k8s.io/v1", "Role", ControlPlaneName, namespace, map[string]any{
 		"metadata": map[string]any{"labels": labels},
-		"rules": []any{
-			rule([]string{""}, []string{
-				"configmaps", "endpoints", "events", "persistentvolumeclaims", "pods", "pods/log",
-				"secrets", "serviceaccounts", "services",
-			}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-			// The terminal executor opens a session into one container through
-			// the exec subresource (ADR-043); that subresource needs its own
-			// grant, and a session only creates one (KOSD-C-90).
-			rule([]string{""}, []string{"pods/exec"}, []string{"create"}),
-			rule([]string{"apps"}, []string{"deployments", "statefulsets", "daemonsets", "replicasets"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-			rule([]string{"batch"}, []string{"jobs", "cronjobs"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-			rule([]string{"networking.k8s.io"}, []string{"ingresses"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-			rule([]string{"policy"}, []string{"poddisruptionbudgets"}, []string{"get", "list", "watch"}),
-			rule([]string{""}, []string{"limitranges"}, []string{"get", "list", "watch"}),
-			rule([]string{"rbac.authorization.k8s.io"}, []string{"roles", "rolebindings"}, []string{"get", "list", "watch", "create", "update", "patch", "delete"}),
-		},
+		"rules":    rules,
 	})
 }
 
@@ -724,20 +744,30 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"runAsGroup": plan.Database.Owner.GID,
 		}
 	}
+	env := []any{}
 	if plan.Mode == ModeExternal {
 		mounts = append(mounts, map[string]any{
 			"name":      "managed-credential",
 			"mountPath": "/etc/kos/managed",
 			"readOnly":  true,
 		})
-		container["env"] = []any{map[string]any{
+		env = append(env, map[string]any{
 			"name":  "KUBECONFIG",
 			"value": "/etc/kos/managed/" + ManagedCredentialKey,
-		}}
+		})
 		volumes = append(volumes, map[string]any{
 			"name":   "managed-credential",
 			"secret": map[string]any{"secretName": ManagedCredentialSecret},
 		})
+	}
+	if plan.ConsoleOrigin != "" {
+		env = append(env, map[string]any{
+			"name":  ConsoleOriginEnv,
+			"value": plan.ConsoleOrigin,
+		})
+	}
+	if len(env) > 0 {
+		container["env"] = env
 	}
 	tokenOwner := fmt.Sprintf("%d:%d", ControlPlaneGroup, ControlPlaneGroup)
 	if plan.Database != nil {

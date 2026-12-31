@@ -89,6 +89,9 @@ type upgradeImageFixtureCounters struct {
 func newUpgradeImageFixture(t *testing.T, external bool) (*commandFakes, *upgradeImageFixtureCounters) {
 	t.Helper()
 	fakes := newRunCommand(t)
+	if !external {
+		seedUpgradeIdentityState(t, fakes)
+	}
 	counters := &upgradeImageFixtureCounters{}
 	var controlServer *httptest.Server
 	if external {
@@ -725,6 +728,7 @@ func seedUpgradeImageRegistration(t *testing.T, fakes *commandFakes, data map[st
 
 func seedUpgradeImageCluster(t *testing.T, fakes *commandFakes, currentImage string, registration map[string]string) {
 	t.Helper()
+	seedUpgradeIdentityState(t, fakes)
 	deployments := []*appsv1.Deployment{
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: install.ControlPlaneName, Namespace: install.DefaultNamespace},

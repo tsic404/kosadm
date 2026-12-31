@@ -63,6 +63,14 @@ func TestInstallOrder__DefinitionsBeforeControlPlane(t *testing.T) {
 	cluster := harness.Start(t)
 	cluster.EnsureNamespace(t, install.DefaultNamespace)
 	cluster.Create(t, harness.Application(objectName, nil))
+	// The previous release left its routing document in the control-plane
+	// namespace; an upgrade without it refuses instead of guessing a route.
+	if _, err := cluster.Dynamic.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).Namespace(install.DefaultNamespace).Create(context.Background(), &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]any{"name": "kosd-window-routing", "namespace": install.DefaultNamespace},
+	}}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed the previous release's routing document: %v", err)
+	}
 
 	// The cluster starts at the previous release: that release's definitions and
 	// the control plane it runs (C-55).

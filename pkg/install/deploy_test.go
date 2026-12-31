@@ -539,6 +539,32 @@ func TestRenderGrantsTerminalExec(t *testing.T) {
 	}
 }
 
+// TestRenderGrantsEndpointSliceRead pins the discovery read the window-routing
+// observer needs: resolving an application's backend endpoint slices lists
+// EndpointSlices in every granted namespace.
+func TestRenderGrantsEndpointSliceRead(t *testing.T) {
+	plan := Plan{Mode: ModeExisting, Owner: "owner", Applications: []string{"team"}}
+	documents, err := Render(plan)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	for _, namespace := range append([]string{DefaultNamespace}, plan.Applications...) {
+		role := namespaceRoleOf(t, documents, namespace)
+		found := false
+		for _, raw := range nestedSlice(t, role, "rules") {
+			rule, _ := raw.(map[string]any)
+			if containsAll(stringsOf(rule["apiGroups"]), "discovery.k8s.io") &&
+				containsAll(stringsOf(rule["resources"]), "endpointslices") &&
+				containsAll(stringsOf(rule["verbs"]), "get", "list", "watch") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("role in %s = %v, want discovery.k8s.io endpointslices get/list/watch", namespace, nestedSlice(t, role, "rules"))
+		}
+	}
+}
+
 // TestRenderGrantsApplicationReconcilerWrites pins the namespaced writes the
 // app reconciler needs for objects an ApplicationDefinition template renders:
 // it applies the dedicated ServiceAccount, workload, Service and the Role and

@@ -26,6 +26,7 @@ func newUpgradeRunCommand(t *testing.T) *commandFakes {
 	t.Helper()
 	fakes := newRunCommand(t)
 	seedRunRegistration(t, fakes)
+	seedUpgradeIdentityState(t, fakes)
 	return fakes
 }
 

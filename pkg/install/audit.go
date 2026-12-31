@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -126,13 +127,28 @@ func (l *AuditLog) Events(_ context.Context, from, to time.Time) ([]AuditEvent, 
 	defer file.Close()
 
 	events := make([]AuditEvent, 0)
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
+	reader := bufio.NewReader(file)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) == 0 || (len(line) == 1 && line[0] == '\n') {
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				return nil, fmt.Errorf("read audit log %s: %w", l.Path, readErr)
+			}
 			continue
 		}
+		if line[len(line)-1] != '\n' {
+			// The API server appends a line at a time; a trailing fragment
+			// without its newline is still being written, so a later read
+			// observes the complete record.
+			if readErr == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("read audit log %s: %w", l.Path, readErr)
+		}
+		line = line[:len(line)-1]
 		record, err := decodeAuditRecord(line)
 		if err != nil {
 			return nil, fmt.Errorf("decode audit event in %s: %w", l.Path, err)
@@ -141,6 +157,11 @@ func (l *AuditLog) Events(_ context.Context, from, to time.Time) ([]AuditEvent, 
 			continue
 		}
 		if !writeVerb(record.Verb) || !objectWrite(record.ObjectRef.Subresource) {
+			continue
+		}
+		if authorizationReview(record.ObjectRef) {
+			// SelfSubjectAccessReview and SelfSubjectRulesReview answer a
+			// permission question without creating a cluster object.
 			continue
 		}
 		at := record.StageTimestamp
@@ -167,9 +188,12 @@ func (l *AuditLog) Events(_ context.Context, from, to time.Time) ([]AuditEvent, 
 				Name:      record.ObjectRef.Name,
 			},
 		})
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read audit log %s: %w", l.Path, err)
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read audit log %s: %w", l.Path, readErr)
+		}
 	}
 	sort.SliceStable(events, func(left, right int) bool { return events[left].At.Before(events[right].At) })
 	return events, nil
@@ -205,6 +229,13 @@ func objectWrite(subresource string) bool {
 	default:
 		return false
 	}
+}
+
+func authorizationReview(ref *auditObjectRef) bool {
+	if ref == nil || ref.APIGroup != "authorization.k8s.io" {
+		return false
+	}
+	return ref.Resource == "selfsubjectaccessreviews" || ref.Resource == "selfsubjectrulesreviews"
 }
 
 // writeVerb reports whether an audit verb is a write C-15 judges.

@@ -3,12 +3,14 @@ package install
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	authv1 "k8s.io/api/authentication/v1"
+	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
@@ -16,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	discoveryfake "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -44,6 +47,8 @@ var renderedGVRs = map[schema.GroupVersionResource]string{
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}:        "RoleBindingList",
 	{Group: "apps", Version: "v1", Resource: "deployments"}:                              "DeploymentList",
 	{Group: "apps", Version: "v1", Resource: "daemonsets"}:                               "DaemonSetList",
+	{Version: "v1", Resource: "configmaps"}:                                              "ConfigMapList",
+	{Version: "v1", Resource: "secrets"}:                                                 "SecretList",
 }
 
 // renderedGVR resolves one rendered class by its resource name.
@@ -229,6 +234,10 @@ type installFixture struct {
 	ready              Ready
 	provisioner        *fixtureProvisioner
 	nodes              fixtureNodes
+	stateRoot          string
+	assetTLS           bool
+	assetTimeout       time.Duration
+	assetPoll          time.Duration
 
 	dynamic    *dynamicfake.FakeDynamicClient
 	kube       *fixtureKube
@@ -248,6 +257,7 @@ func newInstallFixture(t *testing.T) *installFixture {
 		settleTimeout:    50 * time.Millisecond,
 		nodeAgentTimeout: 50 * time.Millisecond,
 		nodes:            fixtureNodes{names: []string{"node-a", "node-b", "node-c"}},
+		stateRoot:        t.TempDir(),
 	}
 	fixture.listKinds = map[schema.GroupVersionResource]string{}
 	for gvr, listKind := range renderedGVRs {
@@ -263,8 +273,18 @@ func newFakeCluster(t *testing.T) *Cluster {
 	for gvr, listKind := range renderedGVRs {
 		listKinds[gvr] = listKind
 	}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(classScheme(listKinds), listKinds)
+	var uidCounter int64
+	dynamicClient.PrependReactor("create", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		object, ok := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+		if ok && object.GetUID() == "" {
+			uidCounter++
+			object.SetUID(types.UID(fmt.Sprintf("fixture-control-uid-%s-%s-%d", object.GetKind(), object.GetName(), uidCounter)))
+		}
+		return false, nil, nil
+	})
 	return &Cluster{
-		Dynamic:       dynamicfake.NewSimpleDynamicClientWithCustomListKinds(classScheme(listKinds), listKinds),
+		Dynamic:       dynamicClient,
 		Kube:          &fixtureKube{Clientset: kubernetesfake.NewSimpleClientset(), discovery: preferredDiscovery{FakeDiscovery: &discoveryfake.FakeDiscovery{Fake: &clienttesting.Fake{}}}},
 		APIExtensions: apiextensionsfake.NewSimpleClientset(),
 	}
@@ -274,11 +294,28 @@ func newFakeCluster(t *testing.T) *Cluster {
 func (f *installFixture) build(t *testing.T, plan Plan) *Installer {
 	t.Helper()
 	f.dynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(classScheme(f.listKinds), f.listKinds, f.objects...)
-	f.kubeClient = kubernetesfake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop"}})
+	var uidCounter int64
+	f.dynamic.PrependReactor("create", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		object, ok := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+		if ok && object.GetUID() == "" {
+			uidCounter++
+			object.SetUID(types.UID(fmt.Sprintf("fixture-uid-%s-%s-%d", object.GetKind(), object.GetName(), uidCounter)))
+		}
+		return false, nil, nil
+	})
+	f.kubeClient = kubernetesfake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: CoreDNSConfigMap, Namespace: CoreDNSNamespace, UID: "coredns-uid", ResourceVersion: "1"}, Data: map[string]string{CoreDNSField: ".:53 {\n    kubernetes cluster.local in-addr.arpa ip6.arpa {\n        pods insecure\n    }\n}\n"}},
+	)
 	f.kubeClient.PrependReactor("create", "selfsubjectreviews", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, &authv1.SelfSubjectReview{Status: authv1.SelfSubjectReviewStatus{
 			UserInfo: authv1.UserInfo{Username: fixtureCaller},
 		}}, nil
+	})
+	f.kubeClient.PrependReactor("create", "selfsubjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		review := action.(clienttesting.CreateAction).GetObject().(*authzv1.SelfSubjectAccessReview).DeepCopy()
+		review.Status.Allowed = true
+		return true, review, nil
 	})
 	f.kubeClient.PrependReactor("create", "serviceaccounts", func(action clienttesting.Action) (bool, runtime.Object, error) {
 		if action.GetSubresource() != "token" {
@@ -298,6 +335,9 @@ func (f *installFixture) build(t *testing.T, plan Plan) *Installer {
 		// The API server reports a definition as Established once it serves it;
 		// mutate the created object and let the tracker store it.
 		created := action.(clienttesting.CreateAction).GetObject().(*apiextensionsv1.CustomResourceDefinition)
+		if created.UID == "" {
+			created.UID = types.UID("fixture-crd-uid-" + created.Name)
+		}
 		created.Status.Conditions = []apiextensionsv1.CustomResourceDefinitionCondition{{
 			Type:   apiextensionsv1.Established,
 			Status: apiextensionsv1.ConditionTrue,
@@ -323,6 +363,10 @@ func (f *installFixture) build(t *testing.T, plan Plan) *Installer {
 		SettleTimeout:         f.settleTimeout,
 		NodeAgentTimeout:      f.nodeAgentTimeout,
 		NoNodeAgentController: f.noNodeAgent,
+		StateRoot:             f.stateRoot,
+		AssetTLS:              f.assetTLS,
+		AssetReadbackTimeout:  f.assetTimeout,
+		AssetReadbackPoll:     f.assetPoll,
 	})
 	if err != nil {
 		t.Fatalf("build the installer: %v", err)

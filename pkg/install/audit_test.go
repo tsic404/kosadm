@@ -57,6 +57,9 @@ func TestAuditLog__namesTheRequesterOfEachObjectWrite(t *testing.T) {
 		`{"stage":"ResponseComplete","verb":"create","user":{"username":"alice"},"objectRef":{"resource":"pods","namespace":"shop","name":"pod","apiVersion":"v1","subresource":"exec"},"stageTimestamp":"`+start.Format(time.RFC3339)+`"}`,
 		// An unfinished request is skipped.
 		`{"stage":"RequestReceived","verb":"create","user":{"username":"alice"},"objectRef":{"resource":"configmaps","namespace":"shop","name":"pending","apiVersion":"v1"},"stageTimestamp":"`+start.Format(time.RFC3339)+`"}`,
+		// A permission preflight answers a question without creating an object.
+		`{"stage":"ResponseComplete","verb":"create","user":{"username":"alice"},"objectRef":{"resource":"selfsubjectaccessreviews","apiGroup":"authorization.k8s.io","apiVersion":"authorization.k8s.io/v1"},"stageTimestamp":"`+start.Format(time.RFC3339)+`"}`,
+		`{"stage":"ResponseComplete","verb":"create","user":{"username":"alice"},"objectRef":{"resource":"selfsubjectrulesreviews","apiGroup":"authorization.k8s.io","apiVersion":"authorization.k8s.io/v1"},"stageTimestamp":"`+start.Format(time.RFC3339)+`"}`,
 		// A write outside the window is skipped.
 		`{"stage":"ResponseComplete","verb":"delete","user":{"username":"alice"},"objectRef":{"resource":"configmaps","namespace":"shop","name":"old","apiVersion":"v1"},"stageTimestamp":"`+from.Add(-time.Second).Format(time.RFC3339)+`"}`,
 		`{"stage":"ResponseComplete","verb":"patch","user":{"username":"alice"},"objectRef":{"resource":"configmaps","namespace":"shop","name":"too-late","apiVersion":"v1"},"stageTimestamp":"`+to.Add(time.Second).Format(time.RFC3339)+`"}`,
@@ -110,6 +113,30 @@ func TestAuditLog__reportsAnUnknownResourceAsUnavailable(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "secrets") {
 		t.Fatalf("error = %v, want the unknown resource named", err)
+	}
+}
+
+func TestAuditLog__ignoresAnIncompleteTrailingLine(t *testing.T) {
+	start := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	path := writeAuditLog(t,
+		`{"stage":"ResponseComplete","verb":"create","user":{"username":"alice"},"objectRef":{"resource":"configmaps","namespace":"shop","name":"first","apiVersion":"v1"},"stageTimestamp":"`+start.Format(time.RFC3339)+`"}`,
+	)
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open audit log: %v", err)
+	}
+	if _, err := file.WriteString(`{"stage":"ResponseComplete","verb":"create"`); err != nil {
+		t.Fatalf("append partial audit record: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close audit log: %v", err)
+	}
+	events, err := (&AuditLog{Path: path, Kinds: auditKinds}).Events(context.Background(), start.Add(-time.Minute), start.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	if len(events) != 1 || events[0].Object.Name != "first" {
+		t.Fatalf("events = %+v, want only the complete record", events)
 	}
 }
 

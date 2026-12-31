@@ -331,6 +331,15 @@ func newUpgradeWorld(t *testing.T) *upgradeWorld {
 // from: the managed side and, when a case needs one, the control-plane side.
 func newUpgradeWorldWith(t *testing.T, managed, controlPlaneObjects []runtime.Object) *upgradeWorld {
 	t.Helper()
+	managed = append(managed, &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      WindowRoutingConfigMap,
+			"namespace": upgradeNamespace,
+		},
+		"data": map[string]any{},
+	}})
 	order := &writeOrder{}
 	definitions := newDefinitionServer(order, servedDefinitions())
 	controlPlane := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), managed...)

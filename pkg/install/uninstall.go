@@ -203,6 +203,11 @@ func (u *Uninstaller) Uninstall(ctx context.Context) (manifest Manifest, err err
 	if err := u.stopControlPlane(ctx); err != nil {
 		return manifest, err
 	}
+	// The route publisher is gone once the control-plane Deployment is; only
+	// now may the window registry and routing document be deleted (KOSD-C-115).
+	if err := u.deleteWindowConfig(ctx); err != nil {
+		return manifest, err
+	}
 	if err := u.releaseFinalizers(ctx); err != nil {
 		return manifest, err
 	}
@@ -238,9 +243,111 @@ func (u *Uninstaller) Uninstall(ctx context.Context) (manifest Manifest, err err
 	if err != nil {
 		return manifest, err
 	}
+	if err := u.deleteInstallationNamespace(ctx); err != nil {
+		return manifest, err
+	}
 	sortEntries(entries)
 	manifest.Entries = entries
 	return manifest, nil
+}
+
+// deleteWindowConfig removes the window material KOS owns inside the KOS
+// namespace after the route publisher stopped: origin registry, routing
+// document, asset TLS delivery material and the readback identity. The
+// installation namespace itself is removed only after definitions and instances
+// are pruned.
+func (u *Uninstaller) deleteWindowConfig(ctx context.Context) error {
+	namespace := u.config.Namespace
+	if namespace == "" {
+		namespace = DefaultNamespace
+	}
+	if u.config.Dynamic == nil {
+		return nil
+	}
+	type target struct {
+		gvr  schema.GroupVersionResource
+		name string
+		kind string
+	}
+	targets := []target{
+		{windowConfigMapGVR, AppOriginsConfigMap, "ConfigMap"},
+		{windowConfigMapGVR, WindowRoutingConfigMap, "ConfigMap"},
+		{windowConfigMapGVR, AssetReadbackConfigMap, "ConfigMap"},
+		{windowConfigMapGVR, InstallationRecordName, "ConfigMap"},
+		{assetSecretGVR, AssetTLSSecretName, "Secret"},
+		{schema.GroupVersionResource{Version: "v1", Resource: "services"}, AssetServiceName, "Service"},
+		{serviceAccountGVR, OriginServiceAccount, "ServiceAccount"},
+		{serviceAccountGVR, AssetReadbackServiceAccount, "ServiceAccount"},
+		{roleGVR, OriginRoleName, "Role"},
+		{roleGVR, AssetReadbackServiceAccount, "Role"},
+		{roleBindingGVR, OriginRoleName, "RoleBinding"},
+		{roleBindingGVR, AssetReadbackServiceAccount, "RoleBinding"},
+	}
+	for _, item := range targets {
+		resource := u.config.Dynamic.Resource(item.gvr).Namespace(namespace)
+		if err := resource.Delete(ctx, item.name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete %s %s: %w", item.kind, item.name, err)
+		}
+		if _, err := resource.Get(ctx, item.name, metav1.GetOptions{}); err == nil {
+			return fmt.Errorf("delete %s %s: object is still present", item.kind, item.name)
+		} else if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("verify %s %s deleted: %w", item.kind, item.name, err)
+		}
+	}
+	return nil
+}
+
+// deleteInstallationNamespace removes D only after every KOS-owned object in
+// it was deleted and verified absent. A namespace without the installation
+// marker is never touched, and a terminating namespace stays as a leftover.
+func (u *Uninstaller) deleteInstallationNamespace(ctx context.Context) error {
+	if u.config.Kube == nil {
+		return nil
+	}
+	namespace := u.config.Namespace
+	if namespace == "" {
+		namespace = DefaultNamespace
+	}
+	object, err := u.config.Kube.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read installation namespace %s: %w", namespace, err)
+	}
+	_, annotated := object.Annotations[InstallationUIDAnnotation]
+	if !annotated && object.Labels[markers.ManagedBy] == "" {
+		return nil
+	}
+	if object.DeletionTimestamp != nil {
+		return fmt.Errorf("installation namespace %s is still terminating", namespace)
+	}
+	namespaces := u.config.Kube.CoreV1().Namespaces()
+	if err := namespaces.Delete(ctx, namespace, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete installation namespace %s: %w", namespace, err)
+	}
+	deadline := time.Now().Add(operationTimeout)
+	for {
+		current, err := namespaces.Get(ctx, namespace, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("verify installation namespace %s deleted: %w", namespace, err)
+		}
+		if current.DeletionTimestamp != nil && len(current.Spec.Finalizers) > 0 {
+			current.Spec.Finalizers = nil
+			if _, err := namespaces.Finalize(ctx, current, metav1.UpdateOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("finalize installation namespace %s: %w", namespace, err)
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("installation namespace %s is still present", namespace)
+		}
+		if err := sleepContext(ctx, 50*time.Millisecond); err != nil {
+			return err
+		}
+	}
 }
 
 // collectData lists the claims and volumes the uninstall leaves in place. Every

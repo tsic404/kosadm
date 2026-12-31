@@ -29,6 +29,7 @@ type cli struct {
 	// capabilityDocument resolves the raw embedded capability index bytes
 	// capability-index writes; nil reads the embedded document.
 	capabilityDocument func() ([]byte, error)
+	assetTLS           bool
 }
 
 // newCLI wires the production functions.
@@ -41,6 +42,7 @@ func newCLI() *cli {
 		openAccounts:       openAccounts,
 		capabilityIndex:    install.EmbeddedCapabilityIndex,
 		capabilityDocument: install.EmbeddedCapabilityIndexDocument,
+		assetTLS:           true,
 	}
 }
 

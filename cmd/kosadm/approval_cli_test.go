@@ -637,6 +637,7 @@ func corruptApprovalRegistration() map[string]string {
 
 func seedSupportedUpgradeApprovalCluster(t *testing.T, fakes *commandFakes, registration map[string]string) {
 	t.Helper()
+	seedUpgradeIdentityState(t, fakes)
 	image := "ghcr.io/kos/kos-control-plane@" + fixtureControlPlaneDigest
 	deployments := []*appsv1.Deployment{
 		{

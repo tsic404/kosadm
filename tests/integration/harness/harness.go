@@ -155,6 +155,9 @@ func StartBareAudited(t *testing.T) *Cluster {
 // without the KOS object model.
 func start(t *testing.T, audited, bare bool) *Cluster {
 	t.Helper()
+	// Each envtest cluster is a fresh installation target. Keep its install
+	// identity state isolated per test instead of sharing the host HOME.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	environment := &envtest.Environment{}
 	if !bare {
 		environment.CRDDirectoryPaths = []string{CRDDirectory(t)}
@@ -204,8 +207,28 @@ func start(t *testing.T, audited, bare bool) *Cluster {
 		Config:        config,
 		AuditLogPath:  auditLogPath,
 	}
+	seedCoreDNS(t, kubeClient)
 	cluster.Plurals = cluster.discoverPlurals(t)
 	return cluster
+}
+
+// seedCoreDNS gives the API server the cluster DNS configuration a real
+// cluster carries, so installation preflight reads a real Corefile.
+func seedCoreDNS(t *testing.T, kube kubernetes.Interface) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	_, err := kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}}, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("create kube-system namespace: %v", err)
+	}
+	config := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"},
+		Data:       map[string]string{"Corefile": ".:53 {\n    kubernetes cluster.local in-addr.arpa ip6.arpa {\n        pods insecure\n        fallthrough in-addr.arpa ip6.arpa\n    }\n}\n"},
+	}
+	if _, err := kube.CoreV1().ConfigMaps("kube-system").Create(ctx, config, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("seed kube-system/coredns: %v", err)
+	}
 }
 
 // RepoRoot returns the repository root the tests run from.

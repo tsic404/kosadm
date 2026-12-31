@@ -57,6 +57,21 @@ ADM-C-70，去空白、转小写，短名与全限定名只比第一个点之前
 上的投递，包括它的库路径与节点固定。只有节点维护升级（`--node`）要求它，且该文件必须是
 命令所在节点上的那一份；显式给的节点只用于校验，不会当作文件来源。
 
+### 窗口同源入口配置
+
+正式部署在运行 `kosadm install`、`kosadm bootstrap` 或 `kosadm upgrade platform` 时通过环境变量
+`KOSD_CONSOLE_ORIGIN` 给出控制台浏览器可序列化的 HTTPS origin（例如
+`https://console.example`，不带路径、查询或通配符），安装器把它写进控制面 Deployment 的
+`kos-control-plane` 容器，不新增 CLI 参数（`KOSD-C-137`）。未设置时既有入口照常服务，但新的
+App 贡献不能激活；设置非空但格式非法时控制面拒绝启动并在错误中点名 `KOSD_CONSOLE_ORIGIN`。
+升级未给出该变量时保留已被服务 Deployment 持有的值；要更改值须给出新值并重启控制面。
+
+安装器在新装或首次迁移时创建控制面命名空间的 `ConfigMap/kosd-app-origins`（初始
+`claims.json` 为 `{}`）与空的 `ConfigMap/kosd-window-routing`；升级不覆盖已存在的对象，
+整机卸载在控制面停止后删除它们（`KOSD-C-115`）。获准部署身份按发行说明用 `kubectl patch`
+写入 `kosd-window-routing` 的 `assetUpstream`、`assetUpstreamCA.pem`、`ingressClassName` 与
+`ingressProfiles.json` 键；控制面对该对象只按名读取（`KOSD-C-130`）。
+
 ## 卸载
 
 ```bash

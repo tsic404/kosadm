@@ -197,6 +197,11 @@ type Plan struct {
 	// BackupRoot is the host directory the backup worker reaches volume data
 	// under and writes its runs to; empty selects DefaultBackupRoot.
 	BackupRoot string
+	// ConsoleOrigin is the browser-serialized console HTTPS origin passed to
+	// the control plane as KOSD_CONSOLE_ORIGIN (KOSD-C-137). It is a deployment
+	// value, not a CLI parameter (ADM-C-54); empty leaves the control plane
+	// unconfigured.
+	ConsoleOrigin string
 	// Managed is how the control plane reaches the managed cluster; the
 	// external form requires it and the other forms leave it empty.
 	Managed ManagedEndpoint
