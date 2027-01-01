@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -69,44 +68,36 @@ func kubeconfigFile(t *testing.T, cluster *harness.Cluster) string {
 	return path
 }
 
-// nodeAgent marks the agent DaemonSet ready before the run: envtest runs no
-// controller, and the installer leaves an existing workload as it is.
+// nodeAgent marks the agent DaemonSet ready once the installation creates it:
+// envtest runs no controller, and the installation owns the namespace it
+// creates.
 func nodeAgent(t *testing.T, cluster *harness.Cluster) {
 	t.Helper()
-	namespaces := cluster.Dynamic.Resource(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"})
-	if _, err := namespaces.Create(context.Background(), &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": installNamespace},
-	}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-		t.Fatalf("create the installation namespace: %v", err)
-	}
-	resource := cluster.Dynamic.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "daemonsets"}).Namespace(installNamespace)
-	agent, err := resource.Create(context.Background(), &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "apps/v1",
-		"kind":       "DaemonSet",
-		"metadata":   map[string]any{"name": install.NodeAgentName, "namespace": installNamespace},
-		"spec": map[string]any{
-			"selector": map[string]any{"matchLabels": map[string]any{"app": install.NodeAgentName}},
-			"template": map[string]any{
-				"metadata": map[string]any{"labels": map[string]any{"app": install.NodeAgentName}},
-				"spec":     map[string]any{"containers": []any{map[string]any{"name": "agent", "image": "agent"}}},
-			},
-		},
-	}}, metav1.CreateOptions{})
-	if apierrors.IsAlreadyExists(err) {
-		agent, err = resource.Get(context.Background(), install.NodeAgentName, metav1.GetOptions{})
-	}
-	if err != nil {
-		t.Fatalf("seed the node agent: %v", err)
-	}
-	generation, _, _ := unstructured.NestedInt64(agent.Object, "metadata", "generation")
-	agent.Object["status"] = map[string]any{
-		"observedGeneration":     generation,
-		"desiredNumberScheduled": int64(1),
-		"numberReady":            int64(1),
-	}
-	if _, err := resource.UpdateStatus(context.Background(), agent, metav1.UpdateOptions{}); err != nil {
-		t.Fatalf("mark the node agent ready: %v", err)
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		resource := cluster.Dynamic.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "daemonsets"}).Namespace(installNamespace)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			agent, err := resource.Get(ctx, install.NodeAgentName, metav1.GetOptions{})
+			if err != nil {
+				continue
+			}
+			generation, _, _ := unstructured.NestedInt64(agent.Object, "metadata", "generation")
+			agent.Object["status"] = map[string]any{
+				"observedGeneration":     generation,
+				"desiredNumberScheduled": int64(1),
+				"numberReady":            int64(1),
+			}
+			if _, err := resource.UpdateStatus(ctx, agent, metav1.UpdateOptions{}); err == nil {
+				return
+			}
+		}
+	}()
 }
 
 // command builds the install command for one window.
@@ -143,6 +134,7 @@ func TestInstallBinaryWindow__CleanAndVolumeAndExtensionPass(t *testing.T) {
 			if name == "volume-and-extension" {
 				seedReconciledVolumeAndApplication(t, cluster)
 			}
+			cluster.ServeAssetReadback(t)
 			database := filepath.Join(t.TempDir(), "kos.db")
 			var stdout strings.Builder
 			run := command(t, bin, kubeconfig, definitions, database, cluster.AuditLogPath)
@@ -233,6 +225,7 @@ func TestInstallBinaryWindow__InstallerWritesFailNamingObjectAndRequester(t *tes
 			cluster := harness.StartAudited(t)
 			cluster.RegisterNode(t, "db-node", harness.HostShortName(t))
 			nodeAgent(t, cluster)
+			cluster.ServeAssetReadback(t)
 			definitions := harness.CRDDirectory(t)
 			kubeconfig := kubeconfigFile(t, cluster)
 			if verb != "create" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -67,6 +68,11 @@ type UpgradeConfig struct {
 	// Wait bounds the wait for one definition to be served; zero selects
 	// defaultUpgradeWait.
 	Wait time.Duration
+	// StateRoot locates the installation record and operation WAL written by
+	// the installation (ADM-C-54). When set, the upgrade verifies the
+	// installation identity before rewriting any window material. Empty keeps
+	// the legacy callers that do not carry local state.
+	StateRoot string
 }
 
 // UpgradeResult is what one upgrade did, in the order it did it (C-55).
@@ -156,6 +162,14 @@ func Upgrade(ctx context.Context, config UpgradeConfig) (UpgradeResult, error) {
 	if err != nil {
 		return result, err
 	}
+	if plan.Mode != ModeExternal {
+		if err := verifyUpgradeIdentity(ctx, config, plan); err != nil {
+			return result, err
+		}
+		if err := applyWindowUpgradeDocuments(ctx, config.Dynamic, documents, &result); err != nil {
+			return result, err
+		}
+	}
 	if err := applyDocuments(ctx, clusterManaged, config.Dynamic, documents, &result); err != nil {
 		return result, err
 	}
@@ -177,6 +191,76 @@ func Upgrade(ctx context.Context, config UpgradeConfig) (UpgradeResult, error) {
 		return result, fmt.Errorf("grant the control-plane extension reads: %w", err)
 	}
 	return result, nil
+}
+
+// verifyUpgradeIdentity reads back the installation fence before an upgrade
+// touches any window object. A missing plan, a namespace whose annotation or
+// UID moved, or a record that does not match refuses the upgrade instead of
+// treating the namespace as a fresh install (ADM-C-54).
+func verifyUpgradeIdentity(ctx context.Context, config UpgradeConfig, plan Plan) error {
+	if config.StateRoot == "" {
+		return nil
+	}
+	if !filepath.IsAbs(config.StateRoot) {
+		return errors.New("InstallIdentityResidual: state root must be absolute")
+	}
+	store, err := findInstallationState(config.StateRoot, plan.Namespace)
+	if err != nil {
+		return err
+	}
+	if store == nil {
+		return fmt.Errorf("InstallIdentityResidual: no installation plan for namespace %s", plan.Namespace)
+	}
+	namespace, err := config.Dynamic.Resource(namespaceGVR).Get(ctx, plan.Namespace, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("InstallIdentityResidual: read installation namespace %s: %w", plan.Namespace, err)
+	}
+	if namespace.GetAnnotations()[InstallationUIDAnnotation] != store.Plan.InstallationUID || string(namespace.GetUID()) != store.Plan.D.NamespaceUID {
+		return errors.New("InstallIdentityResidual: installation namespace identity does not match the state plan")
+	}
+	record, err := config.Dynamic.Resource(stateConfigMapGVR).Namespace(plan.Namespace).Get(ctx, InstallationRecordName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("InstallIdentityResidual: read installation record: %w", err)
+	}
+	parsed, err := parseInstallationRecord(unstructuredToConfigMap(record))
+	if err != nil {
+		return fmt.Errorf("InstallIdentityResidual: %w", err)
+	}
+	if string(record.GetUID()) != store.Plan.D.InstallationRecordUID || parsed.InstallationUID != store.Plan.InstallationUID || parsed.NamespaceUID != store.Plan.D.NamespaceUID {
+		return errors.New("InstallIdentityResidual: installation record content does not match the state plan")
+	}
+	return nil
+}
+
+// applyWindowUpgradeDocuments validates the two window ConfigMaps before any
+// definition or control-plane write: the routing document must exist on an
+// upgrade, while the origin registry may be created only when it is missing
+// (first migration) and is never rewritten (ADM-C-77, KOSD-C-115).
+func applyWindowUpgradeDocuments(ctx context.Context, client dynamic.Interface, documents []Document, result *UpgradeResult) error {
+	for _, document := range documents {
+		if !isWindowConfigMap(document) {
+			continue
+		}
+		name := document.Object.GetName()
+		_, err := client.Resource(document.GVR).Namespace(document.Object.GetNamespace()).Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			continue
+		}
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("read window config %s: %w", name, err)
+		}
+		if name == WindowRoutingConfigMap {
+			return fmt.Errorf("window routing document %s is missing; refusing to upgrade without the established route", name)
+		}
+		created, err := createWindowConfigIfMissing(ctx, client, document)
+		if err != nil {
+			return err
+		}
+		if created {
+			result.Objects = append(result.Objects, clusterManaged+"/"+document.GVR.Resource+"/"+name)
+		}
+	}
+	return nil
 }
 
 // normalize fills the defaults and refuses a configuration the upgrade cannot
@@ -232,6 +316,9 @@ func applyDocuments(ctx context.Context, cluster string, client dynamic.Interfac
 		// resident loop reconciled (KOSD-C-125, ADM-C-71).
 		if document.GVR.Resource == "configmaps" &&
 			(document.Object.GetName() == ControllerRuntimeConfigMap || document.Object.GetName() == CredentialBindingConfigMap) {
+			continue
+		}
+		if isWindowConfigMap(document) {
 			continue
 		}
 		if err := applyDocument(ctx, client, document); err != nil {
@@ -372,6 +459,7 @@ func applyDocument(ctx context.Context, client dynamic.Interface, document Docum
 	updated := document.Object.DeepCopy()
 	updated.SetResourceVersion(served.GetResourceVersion())
 	carryAllocated(served, updated)
+	carryConsoleOrigin(served, updated)
 	if _, err := writable.Update(ctx, updated, metav1.UpdateOptions{FieldManager: InstallerServiceAccount}); err != nil {
 		return fmt.Errorf("replace %s %s: %w", document.GVR.Resource, document.Object.GetName(), err)
 	}

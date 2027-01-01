@@ -55,10 +55,11 @@ coverage:
 # integration needs a kube-apiserver and etcd; the assets are the pinned envtest
 # release. Packages run one at a time: each case boots its own API server, and a
 # parallel run piles up control planes until the host refuses to start another
-# etcd. These cases exercise real API-server behaviour and are not part of the
-# coverage denominator.
+# etcd. The formal window cases wait the 60 second quiet period per install, so
+# the package budget is larger than go test's 10 minute default. These cases
+# exercise real API-server behaviour and are not part of the coverage denominator.
 integration: envtest-assets
-	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test -p 1 ./tests/integration/... -count=1 -v
+	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test -p 1 -timeout 20m ./tests/integration/... -count=1 -v
 
 # envtest-version is the only place the pinned control-plane version is written
 # down: CI reads it for the cache key, so the two cannot drift apart.

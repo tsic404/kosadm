@@ -185,10 +185,14 @@ func TestDecodeInto__refusesAnObjectItsTargetCannotHold(t *testing.T) {
 // instead of being hidden behind a successful removal.
 func TestRollback__reportsADeletionItCannotComplete(t *testing.T) {
 	kube := kubernetesfake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kos-system"}})
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(classScheme(renderedGVRs), renderedGVRs, &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1", "kind": "ServiceAccount",
+		"metadata": map[string]any{"name": "kos-control-plane", "namespace": "kos-system", "uid": "sa-uid"},
+	}})
 	installer := &Installer{
-		config: Config{Kube: kube, Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())},
+		config: Config{Kube: kube, Dynamic: dynamicClient},
 		created: []createdObject{
-			{gvr: serviceAccountResource, namespace: "kos-system", name: "kos-control-plane"},
+			{gvr: serviceAccountResource, namespace: "kos-system", name: "kos-control-plane", uid: "sa-uid"},
 		},
 	}
 	installer.config.Dynamic.(*dynamicfake.FakeDynamicClient).PrependReactor("delete", "serviceaccounts", func(k8stesting.Action) (bool, runtime.Object, error) {

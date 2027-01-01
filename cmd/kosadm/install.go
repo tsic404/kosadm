@@ -24,10 +24,14 @@ import (
 // runInstall executes the existing-cluster form, or the external-control-plane
 // form when --external is set (C-54).
 func (c *cli) runInstall(args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "recover" {
+		return c.runInstallRecover(args[1:], out)
+	}
 	set := flag.NewFlagSet("install", flag.ContinueOnError)
 	set.SetOutput(os.Stderr)
 	var flags installFlags
 	flags.register(set)
+	flags.assetTLS = c.assetTLS
 	external := set.Bool("external", false,
 		"run the control plane outside the managed cluster (C-54 external-control-plane form)")
 	controlPlaneKubeconfig := set.String("control-plane-kubeconfig", "",
@@ -78,6 +82,7 @@ func (c *cli) runInstall(args []string, out io.Writer) error {
 		NodeAgentImage: flags.nodeAgentImage,
 		BackupImage:    flags.backupImage,
 		BackupRoot:     flags.backupRoot,
+		ConsoleOrigin:  os.Getenv(install.ConsoleOriginEnv),
 	}
 	// The database is mounted into the cluster that runs the control plane: the
 	// managed cluster for every form but the external one, where the workload
@@ -174,6 +179,7 @@ func (c *cli) runBootstrap(args []string, out io.Writer) error {
 	set.SetOutput(os.Stderr)
 	var flags installFlags
 	flags.register(set)
+	flags.assetTLS = c.assetTLS
 	nodes := set.Int("nodes", 0, "declared node count of the bootstrap; must be at least one")
 	provisionCommand := set.String("provision-command", "",
 		"command that brings the declared nodes up and writes --kubeconfig (required); KOS_NODES carries the count")
@@ -225,6 +231,7 @@ func (c *cli) runBootstrap(args []string, out io.Writer) error {
 		NodeAgentImage: flags.nodeAgentImage,
 		BackupImage:    flags.backupImage,
 		BackupRoot:     flags.backupRoot,
+		ConsoleOrigin:  os.Getenv(install.ConsoleOriginEnv),
 	}).Normalize()
 	if err != nil {
 		return exitError{message: err.Error(), code: 2}
@@ -340,6 +347,7 @@ func (f installFlags) config(plan install.Plan, clusterClients clients, source i
 		SettleTimeout:    f.settleTimeout,
 		NodeAgentTimeout: f.nodeAgentTimeout,
 		ReadGrantTimeout: 5 * time.Minute,
+		AssetTLS:         f.assetTLS,
 	}
 	if f.auditLog != "" {
 		kinds, err := install.DiscoveryKinds(clusterClients.kube.Discovery())

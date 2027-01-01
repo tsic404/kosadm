@@ -269,6 +269,7 @@ func (f *platformFlags) plan(endpoint func() (install.ManagedEndpoint, error)) (
 		NodeAgentImage: f.nodeAgentImage,
 		BackupImage:    f.backupImage,
 		BackupRoot:     f.backupRoot,
+		ConsoleOrigin:  os.Getenv(install.ConsoleOriginEnv),
 	}
 	// An upgrade rewrites the workload, so it has to keep the database delivery
 	// the installation put there: rendering without it would point the control
@@ -411,6 +412,10 @@ func (c *cli) runUpgradePlatform(args []string, out io.Writer) error {
 		}
 	}
 
+	stateRoot, err := install.ResolveStateRoot()
+	if err != nil {
+		return err
+	}
 	config := install.UpgradeConfig{
 		Plan:                plan,
 		APIExtensions:       managedClients.extended,
@@ -419,6 +424,7 @@ func (c *cli) runUpgradePlatform(args []string, out io.Writer) error {
 		Frameworks:          frameworks,
 		Artifacts:           frameworks.Artifacts,
 		ReadGrantTimeout:    5 * time.Minute,
+		StateRoot:           stateRoot,
 		ControlPlaneCluster: controlPlane,
 	}
 	result, upgradeErr := install.Upgrade(ctx, config)

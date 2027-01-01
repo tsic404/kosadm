@@ -410,8 +410,8 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 		}
 	}
 	roles := documentsOfKind(documents, "Role")
-	if len(roles) != 3 {
-		t.Fatalf("rendered %d roles, want the control-plane, declared-namespace and installer roles", len(roles))
+	if len(roles) != 5 {
+		t.Fatalf("rendered %d roles, want the control-plane, declared-namespace, installer, origin and readback roles", len(roles))
 	}
 	namespaces := make(map[string]bool)
 	for _, role := range roles {
@@ -421,8 +421,8 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 		t.Fatalf("roles live in %v, want the installation and the declared namespace", namespaces)
 	}
 	bindings := documentsOfKind(documents, "RoleBinding")
-	if len(bindings) != 3 {
-		t.Fatalf("rendered %d role bindings, want one per granted namespace and one for the installer role", len(bindings))
+	if len(bindings) != 5 {
+		t.Fatalf("rendered %d role bindings, want one per granted namespace, the installer, origin and readback bindings", len(bindings))
 	}
 	for _, binding := range bindings {
 		roleKind, _, _ := unstructured.NestedString(binding.Object.Object, "roleRef", "kind")
@@ -432,6 +432,22 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 			if len(subjects) != 1 || subjects[0].(map[string]any)["name"] != InstallerServiceAccount {
 				t.Fatalf("binding %s/%s binds %v, want the installer identity",
 					binding.Object.GetNamespace(), binding.Object.GetName(), subjects)
+			}
+			continue
+		}
+		if roleName == OriginRoleName || roleName == AssetReadbackServiceAccount {
+			wantSubject := OriginServiceAccount
+			if roleName == AssetReadbackServiceAccount {
+				wantSubject = AssetReadbackServiceAccount
+			}
+			if roleKind != "Role" {
+				t.Fatalf("binding %s/%s points at %s/%s, want Role/%s",
+					binding.Object.GetNamespace(), binding.Object.GetName(), roleKind, roleName, roleName)
+			}
+			subjects := nestedSlice(t, binding.Object, "subjects")
+			if len(subjects) != 1 || subjects[0].(map[string]any)["name"] != wantSubject {
+				t.Fatalf("binding %s/%s binds %v, want %s",
+					binding.Object.GetNamespace(), binding.Object.GetName(), subjects, wantSubject)
 			}
 			continue
 		}

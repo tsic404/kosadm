@@ -34,6 +34,8 @@ func usage(w io.Writer) {
 
 Usage:
   kosadm install   [flags]   install into a cluster that already runs
+  kosadm install recover --operation-id <uuid>
+                             settle an interrupted installation from its state root
   kosadm bootstrap [flags]   bring the run kernel up on a bare host, then install
   kosadm upgrade   <form>    move a running KOS to a newer release
   kosadm uninstall [flags]   remove an installation and print the leftover manifest
@@ -128,6 +130,7 @@ type installFlags struct {
 	settleTimeout    time.Duration
 	nodeAgentTimeout time.Duration
 	approvals        approvalFileFlag
+	assetTLS         bool
 }
 
 // registerInstall adds the shared flags to one command.

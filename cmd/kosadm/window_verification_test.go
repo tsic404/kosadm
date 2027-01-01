@@ -42,6 +42,7 @@ type windowVerificationFixture struct {
 	component            *unstructured.Unstructured
 	caPEM                []byte
 	caKeyPEM             []byte
+	servingPEM           []byte
 	applicationNamespace string
 }
 
@@ -87,6 +88,19 @@ func seedWindowVerification(t *testing.T) *windowVerificationFixture {
 		},
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("seed the authority: %v", err)
+	}
+	serving, err := windowverification.EnsureServing(nil, install.DefaultNamespace)
+	if err != nil {
+		t.Fatalf("issue the test serving certificate: %v", err)
+	}
+	if _, err := fakes.kube.CoreV1().Secrets(install.DefaultNamespace).Create(context.Background(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: windowverification.ServerSecret, Namespace: install.DefaultNamespace},
+		Data: map[string][]byte{
+			windowverification.ServerCertKey: serving.CertificatePEM(),
+			windowverification.ServerKeyKey:  serving.KeyPEM(),
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed the serving certificate: %v", err)
 	}
 	if _, err := fakes.kube.CoreV1().ConfigMaps(install.DefaultNamespace).Create(context.Background(), &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: windowverification.BindingsConfigMap, Namespace: install.DefaultNamespace},
@@ -138,7 +152,7 @@ func seedWindowVerification(t *testing.T) *windowVerificationFixture {
 	}
 	return &windowVerificationFixture{
 		fakes: fakes, digest: digest, application: "kos-filemanager", component: component,
-		caPEM: authority.CertificatePEM(), caKeyPEM: authority.KeyPEM(), applicationNamespace: applicationNS,
+		caPEM: authority.CertificatePEM(), caKeyPEM: authority.KeyPEM(), servingPEM: serving.CertificatePEM(), applicationNamespace: applicationNS,
 	}
 }
 
@@ -202,14 +216,14 @@ func TestWindowVerification__approveDeliversIdentityAndRevokeWithdrawsIt(t *test
 		t.Fatalf("read the client identity: %v", err)
 	}
 	if secret.Type != corev1.SecretTypeTLS || len(secret.Data[windowverification.ClientCertKey]) == 0 ||
-		len(secret.Data[windowverification.ClientKeyKey]) == 0 || string(secret.Data[windowverification.ClientCAKey]) != string(fixture.caPEM) ||
+		len(secret.Data[windowverification.ClientKeyKey]) == 0 || string(secret.Data[windowverification.ClientCAKey]) != string(fixture.servingPEM) ||
 		string(secret.Data[windowverification.AddressKey]) != windowverification.VerificationAddress(install.DefaultNamespace) {
-		t.Fatalf("client secret = %+v, want the dedicated identity, authority and private address", secret.Data)
+		t.Fatalf("client secret = %+v, want the dedicated identity, serving certificate and private address", secret.Data)
 	}
 	if fingerprint := fingerprintOfPEM(t, secret.Data[windowverification.ClientCertKey]); fingerprint != binding.CertificateSHA256 {
 		t.Fatalf("client certificate fingerprint = %q, want the registered %q", fingerprint, binding.CertificateSHA256)
 	}
-	events, err := fixture.fakes.kube.CoreV1().Events(install.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
+	events, err := fixture.fakes.kube.CoreV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(events.Items) == 0 {
 		t.Fatalf("events = %v (%v), want the approval audit", events, err)
 	}
@@ -217,6 +231,9 @@ func TestWindowVerification__approveDeliversIdentityAndRevokeWithdrawsIt(t *test
 	for _, event := range events.Items {
 		if event.Reason == "WindowVerificationApproved" {
 			approved = true
+			if event.InvolvedObject.Namespace != "" || event.InvolvedObject.Kind != "SystemComponent" {
+				t.Fatalf("approval event involvedObject = %+v, want cluster-scoped SystemComponent", event.InvolvedObject)
+			}
 			if !strings.Contains(event.Message, binding.EnableID) || !strings.Contains(event.Message, binding.CertificateSHA256) {
 				t.Fatalf("approval event message = %q, want the enable and certificate identity", event.Message)
 			}
@@ -244,7 +261,7 @@ func TestWindowVerification__approveDeliversIdentityAndRevokeWithdrawsIt(t *test
 	if _, err := fixture.fakes.kube.CoreV1().Secrets(fixture.applicationNamespace).Get(context.Background(), "kos-filemanager-window-verification", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("client identity after revoke = %v, want it removed", err)
 	}
-	events, err = fixture.fakes.kube.CoreV1().Events(install.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
+	events, err = fixture.fakes.kube.CoreV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}
@@ -317,6 +334,15 @@ func TestWindowVerification__refusesValuesThatDoNotMatchTheLiveActivation(t *tes
 				}
 			},
 			want: "is not owned by application",
+		},
+		{
+			name: "serving certificate",
+			seed: func(t *testing.T, f *windowVerificationFixture) {
+				if err := f.fakes.kube.CoreV1().Secrets(install.DefaultNamespace).Delete(context.Background(), windowverification.ServerSecret, metav1.DeleteOptions{}); err != nil {
+					t.Fatalf("delete serving certificate: %v", err)
+				}
+			},
+			want: "serving certificate",
 		},
 		{
 			name: "backend deployment ownership",

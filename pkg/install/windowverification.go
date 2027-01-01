@@ -80,6 +80,10 @@ func ApproveWindowVerification(ctx context.Context, kube kubernetes.Interface, c
 	if err != nil {
 		return WindowVerificationResult{}, err
 	}
+	servingCertPEM, err := readServingCertificate(ctx, kube, namespace)
+	if err != nil {
+		return WindowVerificationResult{}, err
+	}
 	enableID := request.SystemComponentUID + "/" + request.ApplicationUID
 	updated, clientCertificate, fingerprint, err := windowverification.Approve(bindings, authority, windowverification.ApprovalInput{
 		Install:              namespace,
@@ -98,7 +102,7 @@ func ApproveWindowVerification(ctx context.Context, kube kubernetes.Interface, c
 	}
 	address := windowverification.VerificationAddress(namespace)
 	clientSecret := windowverification.ClientSecretName(request.AppID)
-	if err := writeClientSecret(ctx, kube, namespace, application.GetNamespace(), application.GetName(), clientSecret, clientCertificate, authority.CertPEM, address); err != nil {
+	if err := writeClientSecret(ctx, kube, namespace, application.GetNamespace(), application.GetName(), clientSecret, clientCertificate, servingCertPEM, address); err != nil {
 		return WindowVerificationResult{}, err
 	}
 	if err := writeBindings(ctx, kube, namespace, registration, updated); err != nil {
@@ -117,7 +121,7 @@ func ApproveWindowVerification(ctx context.Context, kube kubernetes.Interface, c
 		CertificateSHA256:    fingerprint,
 		VerificationAddress:  address,
 	}
-	if err := recordWindowVerificationEvent(ctx, kube, namespace, component.GetName(), string(component.GetUID()), "WindowVerificationApproved", fmt.Sprintf(
+	if err := recordWindowVerificationEvent(ctx, kube, component.GetName(), string(component.GetUID()), "WindowVerificationApproved", fmt.Sprintf(
 		"approved window verification for app %s application %s component %s enable %s certificate %s package %s service account %s (%s) address %s",
 		request.AppID, request.ApplicationUID, request.SystemComponentUID, enableID, fingerprint, request.PackageDigest, serviceAccount, serviceAccountUID, address)); err != nil {
 		return WindowVerificationResult{}, err
@@ -169,7 +173,7 @@ func RevokeWindowVerification(ctx context.Context, kube kubernetes.Interface, cl
 	if component, err := componentByUID(ctx, client, request.SystemComponentUID); err == nil {
 		componentName = component.GetName()
 	}
-	if err := recordWindowVerificationEvent(ctx, kube, namespace, componentName, request.SystemComponentUID, "WindowVerificationRevoked", fmt.Sprintf(
+	if err := recordWindowVerificationEvent(ctx, kube, componentName, request.SystemComponentUID, "WindowVerificationRevoked", fmt.Sprintf(
 		"revoked window verification for app %s application %s component %s enable %s package %s client secret %s",
 		request.AppID, request.ApplicationUID, request.SystemComponentUID, matching.EnableID, request.PackageDigest, result.ClientSecret)); err != nil {
 		return WindowVerificationResult{}, err
@@ -357,10 +361,24 @@ func readAuthority(ctx context.Context, kube kubernetes.Interface, namespace str
 	return windowverification.CertificateFromPEM(certPEM, keyPEM)
 }
 
-// writeClientSecret delivers the dedicated client identity, the authority and
-// the private HTTPS address to the approved backend's namespace. Only the
-// corresponding backend mounts this Secret.
-func writeClientSecret(ctx context.Context, kube kubernetes.Interface, namespace, applicationNamespace, applicationName, name string, certificate windowverification.Certificate, authorityPEM []byte, address string) error {
+// readServingCertificate loads the control plane's serving certificate PEM that
+// the approved backend trusts when it calls the private HTTPS address.
+func readServingCertificate(ctx context.Context, kube kubernetes.Interface, namespace string) ([]byte, error) {
+	secret, err := kube.CoreV1().Secrets(namespace).Get(ctx, windowverification.ServerSecret, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("read the window-verification serving certificate %s/%s: %w", namespace, windowverification.ServerSecret, err)
+	}
+	certPEM := secret.Data[windowverification.ServerCertKey]
+	if len(certPEM) == 0 {
+		return nil, fmt.Errorf("the window-verification serving certificate %s/%s holds no %s", namespace, windowverification.ServerSecret, windowverification.ServerCertKey)
+	}
+	return certPEM, nil
+}
+
+// writeClientSecret delivers the dedicated client identity, the control plane's
+// serving certificate and the private HTTPS address to the approved backend's
+// namespace. Only the corresponding backend mounts this Secret.
+func writeClientSecret(ctx context.Context, kube kubernetes.Interface, namespace, applicationNamespace, applicationName, name string, certificate windowverification.Certificate, servingCertPEM []byte, address string) error {
 	secrets := kube.CoreV1().Secrets(applicationNamespace)
 	desired := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -372,7 +390,7 @@ func writeClientSecret(ctx context.Context, kube kubernetes.Interface, namespace
 		Data: map[string][]byte{
 			windowverification.ClientCertKey: certificate.CertPEM,
 			windowverification.ClientKeyKey:  certificate.KeyPEM,
-			windowverification.ClientCAKey:   authorityPEM,
+			windowverification.ClientCAKey:   servingCertPEM,
 			windowverification.AddressKey:    []byte(address),
 		},
 	}
@@ -393,7 +411,7 @@ func writeClientSecret(ctx context.Context, kube kubernetes.Interface, namespace
 	if err != nil {
 		return fmt.Errorf("confirm the window-verification client secret %s/%s: %w", applicationNamespace, name, err)
 	}
-	if len(stored.Data[windowverification.ClientCertKey]) == 0 || len(stored.Data[windowverification.ClientKeyKey]) == 0 {
+	if len(stored.Data[windowverification.ClientCertKey]) == 0 || len(stored.Data[windowverification.ClientKeyKey]) == 0 || len(stored.Data[windowverification.ClientCAKey]) == 0 {
 		return fmt.Errorf("the window-verification client secret %s/%s is not effective", applicationNamespace, name)
 	}
 	return nil
@@ -457,12 +475,14 @@ func confirmBinding(ctx context.Context, kube kubernetes.Interface, namespace st
 
 // recordWindowVerificationEvent writes an installation-identity audit event.
 // It records the object, enablement, certificate identity and result, and
-// never a private key or a token (KOSD-C-131).
-func recordWindowVerificationEvent(ctx context.Context, kube kubernetes.Interface, namespace, componentName, componentUID, reason, message string) error {
+// never a private key or a token (KOSD-C-131). SystemComponent is
+// cluster-scoped, so the event lives in the default namespace where Kubernetes
+// accepts an empty involvedObject.namespace.
+func recordWindowVerificationEvent(ctx context.Context, kube kubernetes.Interface, componentName, componentUID, reason, message string) error {
 	event := &corev1.Event{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("kosadm-window-verification-%d", time.Now().UnixNano()),
-			Namespace: namespace,
+			Namespace: metav1.NamespaceDefault,
 		},
 		InvolvedObject: corev1.ObjectReference{
 			APIVersion: api.Group + "/" + v1beta1.GroupVersion.Version,
@@ -480,7 +500,7 @@ func recordWindowVerificationEvent(ctx context.Context, kube kubernetes.Interfac
 		LastTimestamp:  metav1.Now(),
 		Count:          1,
 	}
-	if _, err := kube.CoreV1().Events(namespace).Create(ctx, event, metav1.CreateOptions{}); err != nil {
+	if _, err := kube.CoreV1().Events(metav1.NamespaceDefault).Create(ctx, event, metav1.CreateOptions{}); err != nil {
 		return fmt.Errorf("record the window-verification audit event: %w", err)
 	}
 	return nil

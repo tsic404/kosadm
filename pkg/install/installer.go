@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -15,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -144,6 +146,15 @@ type Config struct {
 	Snapshotter SnapshotSource
 	// Clock supplies the window start; nil means the wall clock.
 	Clock func() time.Time
+	// StateRoot overrides the ADM-C-54 state root; empty resolves the
+	// XDG/HOME default. A delivery passes it only through the environment.
+	StateRoot string
+	// AssetTLS enables the ADM-C-77 asset TLS delivery and route commit.
+	AssetTLS bool
+	// AssetReadbackTimeout bounds the BASS readback wait; zero selects 120s.
+	AssetReadbackTimeout time.Duration
+	// AssetReadbackPoll is the readback interval; zero selects 1s.
+	AssetReadbackPoll time.Duration
 }
 
 // Result is what one installation run reports.
@@ -210,6 +221,13 @@ type Installer struct {
 	// claimOpened reports that this run opened the first Owner's claim window,
 	// so only a completed installation prints a claim instruction (C-68).
 	claimOpened bool
+	// store is the ADM-C-54 durable plan/WAL pair; nil for the external form
+	// and for a test fixture that keeps its state in a temporary directory.
+	store          *StateStore
+	discovery      ClusterDiscovery
+	identityPlan   *StatePlan
+	existingState  *StateStore
+	suppressLedger bool
 }
 
 // createdObject is one object this run created and would remove on rollback.
@@ -219,6 +237,7 @@ type createdObject struct {
 	gvr         schema.GroupVersionResource
 	namespace   string
 	name        string
+	uid         string
 	isNamespace bool
 	definition  bool
 }
@@ -378,7 +397,11 @@ func (i *Installer) run(ctx context.Context) (Result, error) {
 	if runErr != nil {
 		rollbackErr = i.rollback(ctx)
 		result.RolledBack = rollbackErr == nil
+		if i.store != nil {
+			runErr = fmt.Errorf("%w (operation %s, state root %s)", runErr, i.store.OperationID, i.store.Root)
+		}
 	}
+	stateErr := i.finishOperationState(runErr, rollbackErr)
 
 	after, snapshotErr := i.snapshot(ctx)
 	quitErr := error(nil)
@@ -402,7 +425,7 @@ func (i *Installer) run(ctx context.Context) (Result, error) {
 		result.Window.Reason = quitErr.Error()
 	}
 	result.Completed = runErr == nil
-	return i.partial(result), errors.Join(runErr, rollbackErr, quitErr)
+	return i.partial(result), errors.Join(runErr, rollbackErr, quitErr, stateErr)
 }
 
 // partial copies the run's progress into the result.
@@ -440,6 +463,11 @@ func (i *Installer) reset() {
 	i.nodes = 0
 	i.ready = false
 	i.claimOpened = false
+	i.store = nil
+	i.discovery = ClusterDiscovery{}
+	i.identityPlan = nil
+	i.existingState = nil
+	i.suppressLedger = false
 }
 
 // runInstall executes the installation steps in order.
@@ -517,6 +545,30 @@ func (i *Installer) preflight(ctx context.Context) error {
 			return fmt.Errorf("read declared namespace %q: %w", namespace, err)
 		}
 	}
+	if i.plan.Mode != ModeExternal {
+		discovery, err := discoverClusterDNS(ctx, i.config.Kube)
+		if err != nil {
+			return err
+		}
+		if err := operatorPreflight(ctx, i.config.Kube, i.plan.Namespace); err != nil {
+			return err
+		}
+		root, err := i.stateRoot()
+		if err != nil {
+			return err
+		}
+		existing, err := findInstallationState(root, i.plan.Namespace)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			if err := i.checkExistingFence(ctx, existing); err != nil {
+				return err
+			}
+		}
+		i.discovery = discovery
+		i.existingState = existing
+	}
 	return nil
 }
 
@@ -525,6 +577,12 @@ func (i *Installer) preflight(ctx context.Context) error {
 // identity and the object definitions, the control-plane cluster keeps the
 // workload (C-54).
 func (i *Installer) createNamespace(ctx context.Context) error {
+	if i.plan.Mode != ModeExternal {
+		if i.existingState != nil {
+			return i.prepareExistingIdentity(ctx, i.existingState)
+		}
+		return i.initializeInitialIdentity(ctx)
+	}
 	clusters := []*Cluster{i.managed()}
 	if i.plan.Mode == ModeExternal {
 		clusters = append(clusters, i.controlPlane())
@@ -559,7 +617,7 @@ func (i *Installer) ensureNamespaceIn(ctx context.Context, cluster *Cluster) err
 			"labels": map[string]any{markers.ManagedBy: write.ManagedByValue},
 		},
 	}}
-	created, err := i.ensureDynamic(ctx, cluster, schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, namespace)
+	created, uid, err := i.ensureDynamic(ctx, cluster, schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, namespace)
 	if err != nil {
 		return err
 	}
@@ -568,6 +626,7 @@ func (i *Installer) ensureNamespaceIn(ctx context.Context, cluster *Cluster) err
 			cluster:     cluster,
 			gvr:         schema.GroupVersionResource{Version: "v1", Resource: "namespaces"},
 			name:        i.plan.Namespace,
+			uid:         uid,
 			isNamespace: true,
 		})
 	}
@@ -586,10 +645,23 @@ func (i *Installer) createDefinitions(ctx context.Context) error {
 		if err := decodeInto(definition, crd); err != nil {
 			return err
 		}
-		_, err := i.config.APIExtensions.ApiextensionsV1().CustomResourceDefinitions().Create(ctx, crd, metav1.CreateOptions{})
+		client := i.config.APIExtensions.ApiextensionsV1().CustomResourceDefinitions()
+		if i.store != nil && !i.suppressLedger {
+			if err := i.store.preregisterCreate(LedgerObject{
+				APIVersion: "apiextensions.k8s.io/v1", Kind: "CustomResourceDefinition", Name: crd.Name,
+			}); err != nil {
+				return err
+			}
+		}
+		created, err := client.Create(ctx, crd, metav1.CreateOptions{})
 		switch {
 		case apierrors.IsAlreadyExists(err):
-			stored, getErr := i.config.APIExtensions.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crd.Name, metav1.GetOptions{})
+			if i.store != nil && !i.suppressLedger {
+				if dropErr := i.store.dropCreate("CustomResourceDefinition", "", crd.Name); dropErr != nil {
+					return dropErr
+				}
+			}
+			stored, getErr := client.Get(ctx, crd.Name, metav1.GetOptions{})
 			if getErr != nil {
 				return fmt.Errorf("read object definition %s: %w", crd.Name, getErr)
 			}
@@ -600,9 +672,26 @@ func (i *Installer) createDefinitions(ctx context.Context) error {
 		case err != nil:
 			return fmt.Errorf("create object definition %s: %w", crd.Name, err)
 		}
+		live, err := client.Get(ctx, crd.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("read back object definition %s: %w", crd.Name, err)
+		}
+		uid := string(live.UID)
+		if uid == "" && created != nil {
+			uid = string(created.UID)
+		}
+		if uid == "" {
+			return fmt.Errorf("InstallIdentityResidual: object definition %s has no UID after create", crd.Name)
+		}
+		if i.store != nil && !i.suppressLedger {
+			if err := i.store.recordCreateUID("CustomResourceDefinition", "", crd.Name, uid); err != nil {
+				return err
+			}
+		}
 		i.created = append(i.created, createdObject{
 			gvr:        schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"},
 			name:       crd.Name,
+			uid:        uid,
 			definition: true,
 		})
 	}
@@ -694,6 +783,9 @@ func (i *Installer) createPermissions(ctx context.Context) error {
 		return err
 	}
 	for _, document := range documents {
+		if isWindowConfigMap(document) {
+			continue
+		}
 		switch document.GVR.Resource {
 		case "clusterroles":
 			if document.Object.GetName() == ControlPlaneName {
@@ -720,6 +812,14 @@ func (i *Installer) createPermissions(ctx context.Context) error {
 			if err := i.ensureDocument(ctx, i.managed(), document); err != nil {
 				return err
 			}
+		}
+	}
+	if i.plan.Mode != ModeExternal {
+		if err := i.ensureWindowConfigObjects(ctx); err != nil {
+			return err
+		}
+		if err := i.deliverAssetTLS(ctx); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -843,7 +943,7 @@ func (i *Installer) createControlPlane(ctx context.Context) error {
 
 // ensureDocument creates one rendered object in cluster when it is missing.
 func (i *Installer) ensureDocument(ctx context.Context, cluster *Cluster, document Document) error {
-	created, err := i.ensureDynamic(ctx, cluster, document.GVR, document.Object)
+	created, uid, err := i.ensureDynamic(ctx, cluster, document.GVR, document.Object)
 	if err != nil {
 		return err
 	}
@@ -853,6 +953,7 @@ func (i *Installer) ensureDocument(ctx context.Context, cluster *Cluster, docume
 			gvr:       document.GVR,
 			namespace: document.Object.GetNamespace(),
 			name:      document.Object.GetName(),
+			uid:       uid,
 		})
 	}
 	return nil
@@ -860,19 +961,52 @@ func (i *Installer) ensureDocument(ctx context.Context, cluster *Cluster, docume
 
 // ensureDynamic creates one object in cluster; an existing object is left as it
 // is, so a repeated installation does not roll back someone else's object.
-func (i *Installer) ensureDynamic(ctx context.Context, cluster *Cluster, gvr schema.GroupVersionResource, object *unstructured.Unstructured) (bool, error) {
+func (i *Installer) ensureDynamic(ctx context.Context, cluster *Cluster, gvr schema.GroupVersionResource, object *unstructured.Unstructured) (bool, string, error) {
+	if i.store != nil && !i.suppressLedger {
+		if err := i.store.preregisterCreate(LedgerObject{
+			APIVersion: object.GetAPIVersion(), Kind: object.GetKind(), Namespace: object.GetNamespace(), Name: object.GetName(),
+		}); err != nil {
+			return false, "", err
+		}
+	}
+	_, err := i.createDynamic(ctx, cluster.Dynamic, gvr, object)
+	if apierrors.IsAlreadyExists(err) {
+		if i.store != nil && !i.suppressLedger {
+			if dropErr := i.store.dropCreate(object.GetKind(), object.GetNamespace(), object.GetName()); dropErr != nil {
+				return false, "", dropErr
+			}
+		}
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("create %s %s: %w", gvr.Resource, object.GetName(), err)
+	}
 	var writable dynamic.ResourceInterface = cluster.Dynamic.Resource(gvr)
 	if namespace := object.GetNamespace(); namespace != "" {
 		writable = cluster.Dynamic.Resource(gvr).Namespace(namespace)
 	}
-	_, err := writable.Create(ctx, object, metav1.CreateOptions{FieldManager: "kos-installer"})
-	if apierrors.IsAlreadyExists(err) {
-		return false, nil
+	live, getErr := writable.Get(ctx, object.GetName(), metav1.GetOptions{})
+	if getErr != nil {
+		return false, "", fmt.Errorf("read back %s %s after create: %w", gvr.Resource, object.GetName(), getErr)
 	}
-	if err != nil {
-		return false, fmt.Errorf("create %s %s: %w", gvr.Resource, object.GetName(), err)
+	uid := string(live.GetUID())
+	if uid == "" {
+		return false, "", fmt.Errorf("InstallIdentityResidual: create %s %s returned no UID", gvr.Resource, object.GetName())
 	}
-	return true, nil
+	if i.store != nil && !i.suppressLedger {
+		if err := i.store.recordCreateUID(object.GetKind(), object.GetNamespace(), object.GetName(), uid); err != nil {
+			return false, "", err
+		}
+	}
+	return true, uid, nil
+}
+
+func (i *Installer) createDynamic(ctx context.Context, client dynamic.Interface, gvr schema.GroupVersionResource, object *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	var writable dynamic.ResourceInterface = client.Resource(gvr)
+	if namespace := object.GetNamespace(); namespace != "" {
+		writable = client.Resource(gvr).Namespace(namespace)
+	}
+	return writable.Create(ctx, object, metav1.CreateOptions{FieldManager: "kos-installer"})
 }
 
 // createFirstOwner creates the first Owner and keeps its one-time password for
@@ -962,11 +1096,21 @@ func (i *Installer) rollback(ctx context.Context) error {
 		if retainLedger && retainsApprovalLedger(i.created[index]) {
 			continue
 		}
+		// A preexisting installation namespace keeps its origin registry and
+		// routing document; an initial install removes what this operation
+		// created before deleting the namespace (ADM-C-54, KOSD-C-115).
+		if retainsWindowConfig(i.created[index]) && i.preexistingNamespace() {
+			continue
+		}
 		if err := i.remove(ctx, i.created[index]); err != nil {
 			problems = append(problems, err)
 		}
 	}
 	return errors.Join(problems...)
+}
+
+func (i *Installer) preexistingNamespace() bool {
+	return i.existingState != nil || (i.store != nil && i.store.Plan.D.Preexisting)
 }
 
 // approvalLedgerRetainedOnStop reports the failure points where a retained
@@ -986,7 +1130,13 @@ func retainsApprovalLedger(created createdObject) bool {
 	if created.isNamespace {
 		return true
 	}
-	return created.gvr.Resource == "configmaps" && created.name == ControllerRuntimeConfigMap
+	return created.gvr.Resource == "configmaps" && (created.name == ControllerRuntimeConfigMap || created.name == InstallationRecordName)
+}
+
+// retainsWindowConfig reports the two window configuration objects that a
+// failed install keeps (KOSD-C-115, KOSD-C-130).
+func retainsWindowConfig(created createdObject) bool {
+	return created.gvr.Resource == "configmaps" && windowConfigMapNames()[created.name]
 }
 
 // remove deletes one created object and waits until it is gone.
@@ -994,22 +1144,51 @@ func (i *Installer) remove(ctx context.Context, created createdObject) error {
 	cluster := i.clusterOf(created)
 	switch {
 	case created.definition:
-		err := cluster.APIExtensions.ApiextensionsV1().CustomResourceDefinitions().Delete(ctx, created.name, metav1.DeleteOptions{})
+		client := cluster.APIExtensions.ApiextensionsV1().CustomResourceDefinitions()
+		live, err := client.Get(ctx, created.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read object definition %s before delete: %w", created.name, err)
+		}
+		if created.uid == "" {
+			return fmt.Errorf("InstallIdentityResidual: object definition %s has no verified UID", created.name)
+		}
+		if string(live.UID) != created.uid {
+			return fmt.Errorf("InstallIdentityResidual: object definition %s UID %s does not match recorded UID %s", created.name, live.UID, created.uid)
+		}
+		uid := types.UID(created.uid)
+		err = client.Delete(ctx, created.name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete object definition %s: %w", created.name, err)
 		}
 		return i.waitGone(ctx, created, func(ctx context.Context) error {
-			_, err := cluster.APIExtensions.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, created.name, metav1.GetOptions{})
+			_, err := client.Get(ctx, created.name, metav1.GetOptions{})
 			return err
 		})
 	case created.isNamespace:
-		return i.deleteNamespace(ctx, cluster, created.name)
+		return i.deleteNamespaceByUID(ctx, cluster, created.name, created.uid)
 	default:
 		var writable dynamic.ResourceInterface = cluster.Dynamic.Resource(created.gvr)
 		if created.namespace != "" {
 			writable = cluster.Dynamic.Resource(created.gvr).Namespace(created.namespace)
 		}
-		err := writable.Delete(ctx, created.name, metav1.DeleteOptions{})
+		live, err := writable.Get(ctx, created.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read %s %s before delete: %w", created.gvr.Resource, created.name, err)
+		}
+		if created.uid == "" {
+			return fmt.Errorf("InstallIdentityResidual: %s %s has no verified UID", created.gvr.Resource, created.name)
+		}
+		if string(live.GetUID()) != created.uid {
+			return fmt.Errorf("InstallIdentityResidual: %s %s UID %s does not match recorded UID %s", created.gvr.Resource, created.name, live.GetUID(), created.uid)
+		}
+		uid := types.UID(created.uid)
+		err = writable.Delete(ctx, created.name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete %s %s: %w", created.gvr.Resource, created.name, err)
 		}
@@ -1024,15 +1203,57 @@ func (i *Installer) remove(ctx context.Context, created createdObject) error {
 // controller that would clear its finalizer does not run in every cluster, so
 // the installer finalizes the namespace it created itself.
 func (i *Installer) deleteNamespace(ctx context.Context, cluster *Cluster, name string) error {
+	return i.deleteNamespaceByUID(ctx, cluster, name, "")
+}
+
+// deleteNamespaceByUID removes the installation's own namespace only when the
+// live object still carries the UID this operation recorded (ADM-C-54).
+func (i *Installer) deleteNamespaceByUID(ctx context.Context, cluster *Cluster, name, recordedUID string) error {
 	client := cluster.Kube.CoreV1().Namespaces()
-	if err := client.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+	deleteOptions := metav1.DeleteOptions{}
+	if recordedUID != "" {
+		if live, getErr := client.Get(ctx, name, metav1.GetOptions{}); getErr == nil {
+			if string(live.UID) != recordedUID {
+				return fmt.Errorf("InstallIdentityResidual: namespace %s UID %s does not match recorded UID %s", name, live.UID, recordedUID)
+			}
+		} else if !apierrors.IsNotFound(getErr) {
+			return fmt.Errorf("read namespace %s before delete: %w", name, getErr)
+		}
+		uid := types.UID(recordedUID)
+		deleteOptions.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+	err := client.Delete(ctx, name, deleteOptions)
+	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete namespace %s: %w", name, err)
+	}
+	if apierrors.IsNotFound(err) {
+		if cluster.Dynamic != nil {
+			if recordedUID != "" {
+				if live, getErr := cluster.Dynamic.Resource(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}).Get(ctx, name, metav1.GetOptions{}); getErr == nil && string(live.GetUID()) != recordedUID {
+					return fmt.Errorf("InstallIdentityResidual: namespace %s UID %s does not match recorded UID %s", name, live.GetUID(), recordedUID)
+				}
+			}
+			if deleteErr := cluster.Dynamic.Resource(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}).Delete(ctx, name, deleteOptions); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
+				return fmt.Errorf("delete namespace %s: %w", name, deleteErr)
+			}
+		}
 	}
 	deadline := time.Now().Add(operationTimeout)
 	for {
 		namespace, err := client.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return nil
+			if cluster.Dynamic == nil {
+				return nil
+			}
+			_, dynamicErr := cluster.Dynamic.Resource(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}).Get(ctx, name, metav1.GetOptions{})
+			if apierrors.IsNotFound(dynamicErr) {
+				return nil
+			}
+			if dynamicErr != nil {
+				return fmt.Errorf("read namespace %s: %w", name, dynamicErr)
+			}
+			namespace = &corev1.Namespace{}
+			err = nil
 		}
 		if err != nil {
 			return fmt.Errorf("read namespace %s: %w", name, err)

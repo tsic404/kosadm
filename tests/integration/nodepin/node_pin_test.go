@@ -43,6 +43,7 @@ func TestInstallNodeSelection__PinsControlPlaneToTheDatabaseHost(t *testing.T) {
 	registerNode(t, cluster, databaseNodeName, hostShortName(t))
 	registerNode(t, cluster, otherNodeName, otherNodeName+"-host")
 	serveNodeAgentRollout(t, cluster, 2)
+	cluster.ServeAssetReadback(t)
 
 	database := filepath.Join(t.TempDir(), "kos.db")
 	output, err := exec.Command(buildManagementCLI(t),

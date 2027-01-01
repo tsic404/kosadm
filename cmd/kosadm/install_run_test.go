@@ -10,6 +10,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	authv1 "k8s.io/api/authentication/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	kubernetesfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
@@ -31,6 +33,8 @@ var renderedListKinds = map[schema.GroupVersionResource]string{
 	{Version: "v1", Resource: "namespaces"}:                                              "NamespaceList",
 	{Version: "v1", Resource: "serviceaccounts"}:                                         "ServiceAccountList",
 	{Version: "v1", Resource: "services"}:                                                "ServiceList",
+	{Version: "v1", Resource: "configmaps"}:                                              "ConfigMapList",
+	{Version: "v1", Resource: "secrets"}:                                                 "SecretList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}:        "ClusterRoleList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}: "ClusterRoleBindingList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}:               "RoleList",
@@ -105,6 +109,7 @@ func releaseDefinition() *unstructured.Unstructured {
 // account database in a temporary file.
 func newRunCommand(t *testing.T) *commandFakes {
 	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	originalHost := hostName
 	t.Cleanup(func() { hostName = originalHost })
 	hostName = func() (string, error) { return "kos-a", nil }
@@ -122,6 +127,18 @@ func newRunCommand(t *testing.T) *commandFakes {
 
 	fakes.kube.Clientset = nil
 	fakes.kube.Clientset = kubernetesClients(fakes)
+	fakes.dynamic.PrependReactor("create", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		object, ok := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+		if ok && object.GetUID() == "" {
+			object.SetUID(types.UID("fixture-" + object.GetKind() + "-" + object.GetName()))
+		}
+		return false, nil, nil
+	})
+	fakes.kube.Clientset.PrependReactor("create", "selfsubjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		review := action.(clienttesting.CreateAction).GetObject().(*authorizationv1.SelfSubjectAccessReview).DeepCopy()
+		review.Status.Allowed = true
+		return true, review, nil
+	})
 	fakes.extensions = apiextensionsClients(fakes)
 
 	// The API server reports who this installation writes as (C-15).
@@ -144,6 +161,9 @@ func newRunCommand(t *testing.T) *commandFakes {
 	// The API server reports a definition as Established once it serves it.
 	fakes.extensions.PrependReactor("create", "customresourcedefinitions", func(action clienttesting.Action) (bool, runtime.Object, error) {
 		created := action.(clienttesting.CreateAction).GetObject().(*apiextensionsv1.CustomResourceDefinition)
+		if created.UID == "" {
+			created.UID = types.UID("fixture-crd-" + created.Name)
+		}
 		created.Status.Conditions = []apiextensionsv1.CustomResourceDefinitionCondition{{
 			Type:   apiextensionsv1.Established,
 			Status: apiextensionsv1.ConditionTrue,
@@ -164,6 +184,7 @@ func kubernetesClients(fakes *commandFakes) *kubernetesfake.Clientset {
 			},
 		},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: install.CoreDNSConfigMap, Namespace: install.CoreDNSNamespace, UID: "coredns-uid", ResourceVersion: "1"}, Data: map[string]string{install.CoreDNSField: ".:53 {\n    kubernetes cluster.local in-addr.arpa ip6.arpa {\n        pods insecure\n    }\n}\n"}},
 	)
 }
 
@@ -342,6 +363,7 @@ func withNodes(t *testing.T, fakes *commandFakes, nodes ...*corev1.Node) {
 		objects = append(objects, node)
 	}
 	objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop"}})
+	objects = append(objects, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: install.CoreDNSConfigMap, Namespace: install.CoreDNSNamespace, UID: "coredns-uid", ResourceVersion: "1"}, Data: map[string]string{install.CoreDNSField: ".:53 {\n    kubernetes cluster.local in-addr.arpa ip6.arpa {\n        pods insecure\n    }\n}\n"}})
 	fakes.kube.Clientset = kubernetesfake.NewSimpleClientset(objects...)
 	fakes.kube.Clientset.PrependReactor("create", "selfsubjectreviews", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, &authv1.SelfSubjectReview{Status: authv1.SelfSubjectReviewStatus{
@@ -353,6 +375,11 @@ func withNodes(t *testing.T, fakes *commandFakes, nodes ...*corev1.Node) {
 			ObjectMeta: metav1.ObjectMeta{Name: install.NodeAgentName, Namespace: "kos-system", Generation: 1},
 			Status:     appsv1.DaemonSetStatus{ObservedGeneration: 1, DesiredNumberScheduled: 1, NumberReady: 1},
 		}, nil
+	})
+	fakes.kube.Clientset.PrependReactor("create", "selfsubjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		review := action.(clienttesting.CreateAction).GetObject().(*authorizationv1.SelfSubjectAccessReview).DeepCopy()
+		review.Status.Allowed = true
+		return true, review, nil
 	})
 }
 
