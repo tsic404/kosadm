@@ -226,10 +226,21 @@ func managedKubeconfig(plan Plan, token string) ([]byte, error) {
 	return encoded, nil
 }
 
+// credentialWrite reports what one credential write did. Created and UID
+// describe the object the create response returned; Uncertain marks a create
+// whose outcome is unknown, so rollback must neither delete it by name nor
+// report it removed.
+type credentialWrite struct {
+	Created   bool
+	UID       string
+	Uncertain bool
+}
+
 // storeCredential writes the credential into a control-plane cluster and
-// returns whether this call created the secret. A repeated write replaces the
-// token it finds, so an expired credential never outlives a renewal.
-func storeCredential(ctx context.Context, kube kubernetes.Interface, namespace string, raw []byte, expiresAt time.Time) (bool, error) {
+// reports whether this call created the secret, with the UID the create
+// response returned. A repeated write replaces the token it finds, so an
+// expired credential never outlives a renewal.
+func storeCredential(ctx context.Context, kube kubernetes.Interface, namespace string, raw []byte, expiresAt time.Time) (credentialWrite, error) {
 	if namespace == "" {
 		namespace = DefaultNamespace
 	}
@@ -247,26 +258,30 @@ func storeCredential(ctx context.Context, kube kubernetes.Interface, namespace s
 		Data: data,
 	}
 	secrets := kube.CoreV1().Secrets(namespace)
-	_, err := secrets.Create(ctx, secret, metav1.CreateOptions{})
+	created, err := secrets.Create(ctx, secret, metav1.CreateOptions{})
 	switch {
 	case apierrors.IsAlreadyExists(err):
 		stored, getErr := secrets.Get(ctx, ManagedCredentialSecret, metav1.GetOptions{})
 		if getErr != nil {
-			return false, fmt.Errorf("read the managed-cluster credential: %w", getErr)
+			return credentialWrite{}, fmt.Errorf("read the managed-cluster credential: %w", getErr)
 		}
 		stored.Data = secret.Data
 		if _, updateErr := secrets.Update(ctx, stored, metav1.UpdateOptions{}); updateErr != nil {
-			return false, fmt.Errorf("replace the managed-cluster credential: %w", updateErr)
+			return credentialWrite{}, fmt.Errorf("replace the managed-cluster credential: %w", updateErr)
 		}
-		return false, nil
+		return credentialWrite{}, nil
 	case err != nil:
-		return false, fmt.Errorf("write the managed-cluster credential: %w", err)
+		return credentialWrite{Uncertain: createOutcomeUncertain(err)}, fmt.Errorf("write the managed-cluster credential: %w", err)
 	}
-	return true, nil
+	uid := ""
+	if created != nil {
+		uid = string(created.UID)
+	}
+	return credentialWrite{Created: true, UID: uid}, nil
 }
 
 // writeCredential stores the credential in the control-plane cluster.
-func (i *Installer) writeCredential(ctx context.Context, raw []byte, expiresAt time.Time) (bool, error) {
+func (i *Installer) writeCredential(ctx context.Context, raw []byte, expiresAt time.Time) (credentialWrite, error) {
 	return storeCredential(ctx, i.controlPlane().Kube, i.plan.Namespace, raw, expiresAt)
 }
 

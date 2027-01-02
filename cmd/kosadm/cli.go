@@ -30,6 +30,8 @@ type cli struct {
 	// capability-index writes; nil reads the embedded document.
 	capabilityDocument func() ([]byte, error)
 	assetTLS           bool
+	// now supplies the clock of the key-ring commands; nil reads the wall clock.
+	now func() time.Time
 }
 
 // newCLI wires the production functions.
@@ -43,7 +45,16 @@ func newCLI() *cli {
 		capabilityIndex:    install.EmbeddedCapabilityIndex,
 		capabilityDocument: install.EmbeddedCapabilityIndexDocument,
 		assetTLS:           true,
+		now:                time.Now,
 	}
+}
+
+// clock is the command's clock, defaulting to the wall clock.
+func (c *cli) clock() func() time.Time {
+	if c.now != nil {
+		return c.now
+	}
+	return time.Now
 }
 
 // capability is the capability index an upgrade verifies its target against.

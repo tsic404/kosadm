@@ -133,7 +133,7 @@ func TestManagedCredential__recordsTheExpiryOnTheCredentialSecret(t *testing.T) 
 	if err != nil {
 		t.Fatalf("store the credential: %v", err)
 	}
-	if !created {
+	if !created.Created {
 		t.Fatal("the first write reported an existing credential")
 	}
 	secret, err := kube.CoreV1().Secrets(namespace).Get(context.Background(), ManagedCredentialSecret, metav1.GetOptions{})
@@ -156,7 +156,7 @@ func TestManagedCredential__recordsTheExpiryOnTheCredentialSecret(t *testing.T) 
 	if err != nil {
 		t.Fatalf("replace the credential: %v", err)
 	}
-	if created {
+	if created.Created {
 		t.Fatal("a repeated write claimed to create the credential")
 	}
 	secrets, err := kube.CoreV1().Secrets(namespace).List(context.Background(), metav1.ListOptions{})
